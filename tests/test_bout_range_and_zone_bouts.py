@@ -91,9 +91,37 @@ class _V:
     ("1", 1), ("3", 3), ("", 1), ("junk", 1),
     ("1-2, 4-5", ((1, 2), (4, 5))), ("1-10", ((1, 10),)),
     ("1-2;4", ((1, 2), (4, 4))), ("5-3", 1),
+    ("0-5", ((1, 5),)), ("0-5, 6-10", ((1, 5), (6, 10))), ("0", 1), ("0-0", 1),
 ])
 def test_bin_spec_parse(text, expect):
     assert G.FPAnalysisGUI._parse_bout_bin_spec(text) == expect
+
+
+@pytest.mark.parametrize("text, ok", [
+    ("", True), ("1", True), ("3", True), ("0-5", True), ("1-2, 4-5", True),
+    ("0", False), ("junk", False), ("5-3", False), ("-4", False),
+    ("1-2, x", False),
+])
+def test_bin_spec_validity(text, ok):
+    assert G.FPAnalysisGUI._bout_bin_spec_is_valid(text) is ok
+
+
+def test_bad_bin_spec_warns_once_per_entry(monkeypatch):
+    shown, logged = [], []
+    monkeypatch.setattr(G.messagebox, 'showwarning',
+                        lambda *a, **k: shown.append(a))
+    app = G.FPAnalysisGUI.__new__(G.FPAnalysisGUI)
+    app.log_message = logged.append
+    app.viz_bout_bin_var = _V("5-3")
+    app._warn_if_bad_bout_bin_spec()
+    app._warn_if_bad_bout_bin_spec()
+    assert len(shown) == 1 and len(logged) == 2
+    app.viz_bout_bin_var = _V("0-5")
+    app._warn_if_bad_bout_bin_spec()
+    assert len(shown) == 1
+    app.viz_bout_bin_var = _V("5-3")
+    app._warn_if_bad_bout_bin_spec()
+    assert len(shown) == 2
 
 
 def _bins_app(max_bouts="all", average=False):

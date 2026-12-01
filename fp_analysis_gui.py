@@ -42,8 +42,8 @@ SUBPROCESS_NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
 # Single source of truth for the application version. Referenced by the
 # Welcome tab, the Info/Changelog tab, and the System Check tab so the
 # displayed version only ever needs to be updated in one place.
-APP_VERSION = "1.36.0"
-APP_VERSION_DATE = "November 13, 2026"
+APP_VERSION = "1.37.0"
+APP_VERSION_DATE = "December 1, 2026"
 
 # ── Shared UI layout constants ──────────────────────────────────────────────
 # A single source of truth for sizing so every tab looks cohesive.
@@ -5793,7 +5793,10 @@ class FPAnalysisGUI:
 
         ttk.Button(param_frame, text="Edit Parameters", style='Compact.TButton',
                    command=self.edit_parameters).pack(side='top', fill='x', pady=3)
-        
+        ttk.Button(param_frame, text="Re-extract Bouts", style='Compact.TButton',
+                   command=self._reextract_bouts_from_processed_data).pack(
+            side='top', fill='x', pady=(0, 3))
+
         # Process button
         ttk.Button(scrollable_frame, text="Run Processing", command=self.run_processing, 
                   style='Accent.TButton').pack(pady=5)
@@ -5861,8 +5864,8 @@ class FPAnalysisGUI:
                   foreground='#0060a0').pack(side='left')
 
         ttk.Label(reextract_frame,
-                  text="Updates bout-aligned traces for all subjects using stored FP signals, "
-                       "no full reprocessing required.",
+                  text="Re-cuts bout and zone-entry traces for all subjects with the current "
+                       "pre/post window, using stored FP signals. No full reprocessing required.",
                   foreground='gray', wraplength=self.ui_px(620),
                   justify='left').pack(side='left', padx=(20, 0))
 
@@ -17140,6 +17143,20 @@ Based on: FP_Behavior_Agnostic_BoutCollector_GCAMP.m
 
 Version {APP_VERSION}  •  {APP_VERSION_DATE}
 ────────────────────────────────────────────────────────────────────────────────
+  • New: Changing the pre/post-bout window in Edit Parameters offers to
+    re-extract every processed subject's bouts from the stored signals,
+    without reanalyzing the session. A "Re-extract Bouts" button sits
+    under Edit Parameters on the Processing tab.
+  • Fix: Re-extracting bouts now re-cuts zone-entry bouts too (they kept
+    the old window), and works for projects with position data but no
+    boutframes file.
+  • Fix: Compare Across Bouts: a "Bouts per bin" range starting at 0
+    (0-5) now means bouts 1-5 instead of being ignored, and an entry that
+    cannot be read now says so instead of quietly drawing one line per
+    bout.
+
+Version 1.36.0  •  November 13, 2026
+────────────────────────────────────────────────────────────────────────────────
   • New: Visualization: Distance from Center plots and exports take
     your own distance ranges (5-10, 10-15, 20-40) as well as a bin
     width.
@@ -21341,7 +21358,11 @@ For detailed documentation, see: TTL_FILE_GUIDE.md"""
 
         filter_var.trace_add('write', apply_filter)
 
+        window_keys = ('preboutseconds', 'postboutseconds', 'baseline_seconds',
+                       'baseline_correct_bouts')
+
         def save_params():
+            window_before = {k: self.params.get(k) for k in window_keys}
             try:
                 for key, var in entries.items():
                     value_str = var.get().strip()
@@ -21423,6 +21444,7 @@ For detailed documentation, see: TTL_FILE_GUIDE.md"""
                 else:
                     self.log_message("Parameters updated (create/open a project to save them)")
                 dialog.destroy()
+                self._offer_bout_reextract(window_before)
             except ValueError as e:
                 messagebox.showerror("Error", f"Please enter valid values.\nNumeric parameters must be numbers.\n\nError: {str(e)}")
 
@@ -21430,6 +21452,37 @@ For detailed documentation, see: TTL_FILE_GUIDE.md"""
         # visible instead of hiding below a screen-height parameter list.
         ttk.Button(save_row, text="Save", command=save_params).pack(pady=12)
 
+
+    def _bout_window_changed(self, before):
+        """True when the bout window or baseline settings differ from *before*."""
+        def norm(v):
+            try:
+                return float(v)
+            except (TypeError, ValueError):
+                return v
+        return any(norm(self.params.get(k)) != norm(v) for k, v in before.items())
+
+    def _offer_bout_reextract(self, before):
+        """After the bout window changes, offer to re-cut the stored bouts.
+
+        Processed subjects keep the traces they were cut with until something
+        re-extracts them, so without this the new window silently applies only
+        to subjects processed from now on."""
+        if not self._bout_window_changed(before):
+            return
+        n = sum(1 for d in self.processed_data.values()
+                if isinstance(d, dict) and d.get('beh_synced') is not None)
+        if not n:
+            return
+        if messagebox.askyesno(
+                "Re-extract Bouts?",
+                f"The bout window changed to "
+                f"{float(self.params.get('preboutseconds', 3.0)):g} s pre / "
+                f"{float(self.params.get('postboutseconds', 3.0)):g} s post.\n\n"
+                f"Re-extract bouts for the {n} processed subject(s) now? This "
+                "re-cuts the traces from the stored signals; the session is "
+                "not reanalyzed."):
+            self._reextract_bouts_from_processed_data()
 
     def update_param_labels(self):
         """Update parameter display labels"""
@@ -31060,6 +31113,44 @@ For detailed documentation, see: TTL_FILE_GUIDE.md"""
 
     # ── Re-extract bouts from stored processed data ──────────────────
 
+    @staticmethod
+    def _has_entry_frames(data):
+        """True when *data* holds at least one detected zone entry."""
+        frames = data.get('entry_frames') if isinstance(data, dict) else None
+        if not isinstance(frames, dict):
+            return False
+        return any(len(v) for v in frames.values() if hasattr(v, '__len__'))
+
+    def _reextract_subject_bouts(self, sid, boutframes_file):
+        """Rebuild one subject's bout traces from its stored synced signal.
+
+        Scored bouts are re-cut from *boutframes_file* and zone-entry bouts
+        from the stored entry frames, both with the current pre/post window and
+        baseline settings.  Nothing upstream (fitting, z-scoring, sync) is
+        rerun.  Returns the names of the stores that were rebuilt.
+
+        Raises when the subject has scored bouts but no boutframes file to
+        re-cut them from: leaving them on the old window while the entry bouts
+        move to the new one would mix windows within one subject.
+        """
+        data = self.processed_data[sid]
+        beh_synced = data['beh_synced']
+        has_entries = self._has_entry_frames(data)
+        if not boutframes_file and (data.get('bouts') or not has_entries):
+            raise FileNotFoundError("no boutframes file available for this subject")
+
+        rebuilt = []
+        if boutframes_file:
+            data['bouts'] = self.extract_bouts(sid, beh_synced, boutframes_file)
+            rebuilt.append('bouts')
+        if has_entries:
+            data['entry_bouts'] = self.extract_entry_bouts(
+                beh_synced, data['entry_frames'],
+                num_photometry_channels=self._beh_channel_count(data),
+                fps=data.get('photometry_fps'))
+            rebuilt.append('entry_bouts')
+        return rebuilt
+
     def _reextract_bouts_from_processed_data(self):
         """Re-run extract_bouts() for every subject using the FP signal already in
         processed_data.  This lets the user update boutframe settings (shifts, scaling,
@@ -31105,7 +31196,11 @@ For detailed documentation, see: TTL_FILE_GUIDE.md"""
                 "Please re-run the full analysis first.")
             return
 
-        if not any(_resolve_boutframes(sid) for sid in subjects_with_data):
+        # Zone-entry bouts come from stored entry frames, not a boutframes
+        # file, so a position-only project can still re-extract.
+        if not any(_resolve_boutframes(sid)
+                   or self._has_entry_frames(self.processed_data[sid])
+                   for sid in subjects_with_data):
             messagebox.showwarning(
                 "No Boutframes File",
                 "No boutframes file is available to re-extract from.\n"
@@ -31129,13 +31224,7 @@ For detailed documentation, see: TTL_FILE_GUIDE.md"""
                     if hasattr(self, '_reextract_status_var') else None
                 ))
                 try:
-                    bf = _resolve_boutframes(sid)
-                    if not bf:
-                        raise FileNotFoundError(
-                            "no boutframes file available for this subject")
-                    beh_synced = self.processed_data[sid]['beh_synced']
-                    bout_data = self.extract_bouts(sid, beh_synced, bf)
-                    self.processed_data[sid]['bouts'] = bout_data
+                    self._reextract_subject_bouts(sid, _resolve_boutframes(sid))
                     n_ok += 1
                     ok_subjects.append(sid)
                 except Exception as exc:
@@ -33670,6 +33759,8 @@ For detailed documentation, see: TTL_FILE_GUIDE.md"""
                 self._warn_if_mixed_bout_windows(valid_subjects)
             except Exception as _e:
                 self.log_message(f"Bout-window check skipped: {_e}")
+        if "Compare Across Bouts" in plot_type:
+            self._warn_if_bad_bout_bin_spec()
 
         # Determine figure size – use user-set values or fall back to
         # content-aware, plot-type-specific defaults (scales with item count).
@@ -40330,10 +40421,50 @@ For detailed documentation, see: TTL_FILE_GUIDE.md"""
                 lo = hi = int(part)
             else:
                 return 1
-            if lo < 1 or hi < lo:
+            # Bouts are numbered from 1, so "0-5" means the first five: clamp
+            # the low end instead of discarding the whole spec.
+            lo = max(1, lo)
+            if hi < lo:
                 return 1
             ranges.append((lo, hi))
         return tuple(ranges) if ranges else 1
+
+    @classmethod
+    def _bout_bin_spec_is_valid(cls, raw):
+        """False when the entry cannot be read and falls back to 1.
+
+        Blank counts as valid (it is the default); a bare 0 does not."""
+        raw = str(raw or '').strip()
+        if not raw:
+            return True
+        if re.fullmatch(r'\d+(\.0*)?', raw):
+            return int(float(raw)) >= 1
+        return isinstance(cls._parse_bout_bin_spec(raw), tuple)
+
+    def _warn_if_bad_bout_bin_spec(self):
+        """Tell the user when "Bouts per bin" could not be read.
+
+        The plot still draws, one line per bout, which looks like binning
+        being ignored.  Logged every time; the popup is shown only when the
+        entry changes so it does not nag on every redraw."""
+        try:
+            raw = str(self.viz_bout_bin_var.get()).strip()
+        except AttributeError:
+            return
+        if self._bout_bin_spec_is_valid(raw):
+            self._bout_bin_warn_sig = None
+            return
+        self.log_message(f'  Warning: Bouts per bin "{raw}" not understood; '
+                         'drawing one line per bout.')
+        if getattr(self, '_bout_bin_warn_sig', None) != raw:
+            self._bout_bin_warn_sig = raw
+            messagebox.showwarning(
+                "Bouts per Bin",
+                f'Could not read "{raw}" as bouts per bin, so the plot shows '
+                "one line per bout.\n\n"
+                "Enter a number (3 = bouts 1-3, 4-6, ...) or bout ranges "
+                "separated by commas (1-5, 6-10). Bouts are numbered from 1 "
+                "and each range must run low to high.")
 
     @staticmethod
     def _bout_bin_indices(bout_num, bin_size):
