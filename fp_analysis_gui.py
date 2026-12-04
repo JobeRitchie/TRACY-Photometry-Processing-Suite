@@ -42,8 +42,8 @@ SUBPROCESS_NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
 # Single source of truth for the application version. Referenced by the
 # Welcome tab, the Info/Changelog tab, and the System Check tab so the
 # displayed version only ever needs to be updated in one place.
-APP_VERSION = "1.37.0"
-APP_VERSION_DATE = "December 1, 2026"
+APP_VERSION = "1.37.1"
+APP_VERSION_DATE = "December 4, 2026"
 
 # ── Shared UI layout constants ──────────────────────────────────────────────
 # A single source of truth for sizing so every tab looks cohesive.
@@ -669,7 +669,8 @@ PARAM_GROUPS = [
     ("Bout Frames", [
         ("Video / photometry alignment",
          "How boutframe numbers become photometry sample indices.", [
-            ('boutframes_video_fps', "Source video FPS", ""),
+            ('boutframes_video_fps', "Source video FPS",
+             "Subjects with an ABEL position file use that file's own rate instead"),
             ('boutframe_fps_scaling', "Video FPS -> photometry FPS scaling",
              "auto (recommended) | on | off. Auto applies it only to subjects "
              "without a behavior/position file; override if bouts drift over the session"),
@@ -2616,6 +2617,10 @@ class FPAnalysisGUI:
             # file, then aligned by frame instead (see synchronize_abel_position).
             'abel_position_pattern': 'ABELposition',
             'abel_position_enabled': True,
+            # Per-subject video rate read from each ABEL position file, so one
+            # project can mix cameras.  Filled in by processing; subjects not
+            # listed use boutframes_video_fps.
+            'subject_video_fps': {},
             # Spike/transient detection parameters for GCaMP fiber photometry
             'spike_threshold_mad': 2.5,  # MAD-based threshold (2.0–3.0 MADs)
             'spike_min_width': 2,        # Minimum event width in frames (~67ms at 30fps; fast GCaMP8)
@@ -4810,7 +4815,6 @@ class FPAnalysisGUI:
             tree.delete(item)
 
         store = self._session_bounds_store()
-        vfps = float(self.params.get('boutframes_video_fps', 30) or 30) or 30.0
         subjects = self._known_subject_ids()
         known = set(map(str, subjects))
         # Bounds keyed to a subject this project does not hold are still listed,
@@ -4822,6 +4826,7 @@ class FPAnalysisGUI:
         n_stale = 0
         for subj in sorted(subjects, key=str):
             rec = store.get(str(subj)) or {}
+            vfps = self._video_fps(subj)
             start = int(rec.get('start', 0) or 0)
             end = int(rec.get('end', 0) or 0)
             trim = 0 if end else int(rec.get('trim_end', 0) or 0)
@@ -4881,8 +4886,11 @@ class FPAnalysisGUI:
                 n_set = sum(1 for r in store.values()
                             if (r or {}).get('start') or (r or {}).get('end')
                             or (r or {}).get('trim_end'))
+                own = self.params.get('subject_video_fps') or {}
+                rate = (f"@ {self._video_fps(None):g} fps video"
+                        + (f" ({len(own)} at their ABEL file's own rate)" if own else ""))
                 self.session_bounds_status.config(
-                    text=f"{n_set} subject(s) bounded @ {vfps:g} fps video.",
+                    text=f"{n_set} subject(s) bounded {rate}.",
                     foreground='gray')
 
     def _populate_session_bounds(self):
@@ -17143,6 +17151,15 @@ Based on: FP_Behavior_Agnostic_BoutCollector_GCAMP.m
 
 Version {APP_VERSION}  •  {APP_VERSION_DATE}
 ────────────────────────────────────────────────────────────────────────────────
+  • Fix: Projects that mix camera frame rates. Each ABEL position file
+    now sets its own subject's video FPS, read from the file, for the
+    position track, boutframes and session bounds. Before, every file
+    used the one 'Boutframes video FPS', so with it at 30 a 6 fps track
+    filled only the first fifth of the session and its velocity came out
+    5x too high (15 fps: 2x). Reprocess affected projects.
+
+Version 1.37.0  •  December 1, 2026
+────────────────────────────────────────────────────────────────────────────────
   • New: Changing the pre/post-bout window in Edit Parameters offers to
     re-extract every processed subject's bouts from the stored signals,
     without reanalyzing the session. A "Re-extract Bouts" button sits
@@ -19203,6 +19220,9 @@ For detailed documentation, see: TTL_FILE_GUIDE.md"""
             self.refresh_exclusions_list()
         self.params['channel_labels'] = {}
         self._sync_channel_labels()
+        # Video rates read from the last project's ABEL files, keyed by the
+        # same reusable subject IDs.
+        self.params['subject_video_fps'] = {}
 
         # Clear all behavior dropdowns so stale behaviors from the prior project
         # don't appear in the new project's UI.
@@ -19878,6 +19898,9 @@ For detailed documentation, see: TTL_FILE_GUIDE.md"""
             # Names belong to this project's implant sites; the last project's
             # must not carry over into one saved before names existed.
             self.params['channel_labels'] = {}
+            # Likewise the per-subject video rates: they describe this
+            # project's files, not the last one's.
+            self.params['subject_video_fps'] = {}
             # Update all parameters, keeping defaults for any new ones not in saved config
             for key, value in loaded_params.items():
                 if key in self.params:
@@ -23639,9 +23662,10 @@ For detailed documentation, see: TTL_FILE_GUIDE.md"""
         case-insensitively, with a positional fallback so a hand-edited header
         cannot silently shift the coordinates into the wrong role.
 
-        ``file_fps`` is recovered from the timestamp column and used only to
-        cross-check the configured video frame rate -- the actual alignment goes
-        through the frame numbers, so a missing timestamp column is survivable.
+        ``file_fps`` is recovered from the timestamp column (ABEL writes it as
+        ``frame / fps`` from the video's own rate) and becomes this subject's
+        video frame rate; a file without usable timestamps returns None and the
+        project-wide 'Boutframes video FPS' applies instead.
         """
         df = read_table(path)
         cols = {str(c).strip().lower(): c for c in df.columns}
@@ -23665,14 +23689,65 @@ For detailed documentation, see: TTL_FILE_GUIDE.md"""
             frames = np.arange(len(df), dtype=float)
 
         file_fps = None
-        if ts is not None and np.isfinite(ts).sum() > 2:
-            d = np.diff(ts[np.isfinite(ts)])
-            d = d[np.isfinite(d) & (d > 0)]
-            if d.size:
-                med = float(np.median(d))
-                if med > 0:
-                    file_fps = 1.0 / med
+        if ts is not None:
+            ok = np.isfinite(ts) & np.isfinite(frames)
+            if ok.sum() > 2:
+                f_ok, t_ok = frames[ok], ts[ok]
+                # Frames per second over the whole span: the six-decimal
+                # timestamps make a single step too coarse (1/0.066667 is
+                # 14.9999), and that error would grow along the session.
+                span_t = float(t_ok[-1] - t_ok[0])
+                span_f = float(f_ok[-1] - f_ok[0])
+                if span_t > 0 and span_f > 0:
+                    file_fps = span_f / span_t
+                else:
+                    d = np.diff(t_ok)
+                    d = d[d > 0]
+                    if d.size:
+                        file_fps = 1.0 / float(np.median(d))
         return frames, x, y, file_fps
+
+    def _set_subject_video_fps(self, subject_id, fps):
+        """Remember (or, with *fps* None, forget) *subject_id*'s own video rate."""
+        store = self.params.get('subject_video_fps')
+        if not isinstance(store, dict):
+            store = {}
+            self.params['subject_video_fps'] = store
+        key = str(subject_id)
+        for k in [k for k in store if str(k).lower() == key.lower()]:
+            del store[k]
+        try:
+            fps = float(fps)
+        except (TypeError, ValueError):
+            return
+        if np.isfinite(fps) and fps > 0:
+            store[key] = fps
+
+    def _video_fps(self, subject_id=None):
+        """Frame rate of the video *subject_id*'s frame numbers count in.
+
+        A subject processed from an ABEL position file uses that file's rate, so
+        a project can mix cameras (6, 15, 30 fps) and every subject's track,
+        boutframes and session bounds still land at the right time.  Everyone
+        else uses the project-wide 'Boutframes video FPS'.
+        """
+        if subject_id is not None:
+            store = self.params.get('subject_video_fps') or {}
+            fps = store.get(str(subject_id))
+            if fps is None:
+                low = str(subject_id).lower()
+                fps = next((v for k, v in store.items() if str(k).lower() == low), None)
+            try:
+                fps = float(fps)
+                if np.isfinite(fps) and fps > 0:
+                    return fps
+            except (TypeError, ValueError):
+                pass
+        try:
+            fps = float(self.params.get('boutframes_video_fps', 30) or 30)
+        except (TypeError, ValueError):
+            fps = 30.0
+        return fps if fps > 0 else 30.0
 
     @keeps_channel_designations
     def process_fp_data(self, subject_id, fpdata_file, computerts_file=None):
@@ -23821,6 +23896,9 @@ For detailed documentation, see: TTL_FILE_GUIDE.md"""
         beh_raw = None
         has_position = False
         abel_position = None  # (frames, x, y, file_fps) once an ABEL file is read
+        # A rate learned from an earlier run's ABEL file must not outlive it:
+        # only the file being loaded now may set this subject's video rate.
+        self._set_subject_video_fps(subject_id, None)
         if computerts_file and os.path.exists(computerts_file):
             self.log_message(f"  Loading behavior/position data...")
             self.root.update_idletasks()  # Allow GUI to update
@@ -23833,14 +23911,25 @@ For detailed documentation, see: TTL_FILE_GUIDE.md"""
                 if self.is_abel_position_file(computerts_file):
                     _af, _ax, _ay, _afps = self._read_abel_position_file(computerts_file)
                     abel_position = (_af, _ax, _ay, _afps)
+                    # The file's own rate numbers this subject's video frames,
+                    # for the track, its boutframes and its session bounds alike.
+                    # One project can mix cameras, so the project-wide setting
+                    # is only the fallback for subjects without such a file.
+                    self._set_subject_video_fps(subject_id, _afps)
+                    result['video_fps'] = self._video_fps(subject_id)
                     beh_raw = np.column_stack(
-                        [_af, _af / float(_afps or 30.0), _ax, _ay])
+                        [_af, _af / self._video_fps(subject_id), _ax, _ay])
                     has_position = bool(np.isfinite(_ax).any() and np.isfinite(_ay).any())
                     _fps_note = f", {_afps:.2f} fps" if _afps else ""
                     self.log_message(
                         f"  ABEL position file detected ({len(_af)} video frames{_fps_note}). "
                         f"It carries video time rather than the acquisition clock, so it is "
                         f"aligned by video frame -- the same way boutframes are.")
+                    if not _afps:
+                        self.log_message(
+                            f"    Warning: no usable timestamp column, so the frame rate "
+                            f"falls back to 'Boutframes video FPS' "
+                            f"({self._video_fps(None):g}).")
                     if not has_position:
                         self.log_message(
                             "    Warning: ABEL position file has no finite X/Y values.")
@@ -24037,7 +24126,7 @@ For detailed documentation, see: TTL_FILE_GUIDE.md"""
         result['session_bound_frames'] = [int(_sb_start),
                                           (int(_sb_end) if _sb_end is not None else 0)]
         if _sb_start or _sb_end is not None:
-            _vfps = float(self.params.get('boutframes_video_fps', 30) or 30)
+            _vfps = self._video_fps(subject_id)
             _end_txt = (f"end frame {_sb_end} ({_sb_end / _vfps:.1f} s)"
                         if _sb_end is not None else "end of recording")
             _trim_n = self._session_end_trim(subject_id)
@@ -25524,17 +25613,18 @@ For detailed documentation, see: TTL_FILE_GUIDE.md"""
             beh[:, 6 + ch] = zscore_data[:, 2 + ch]
         beh[:, kin_base] = zscore_data[:, 0]    # elapsed time (minutes)
 
-        # Frame-rate sanity check: the frame -> sample conversion uses the
-        # configured video FPS, so a file recorded at a different rate would be
-        # stretched by a factor that grows with time.  Report the disagreement
-        # rather than silently trusting either number.
-        vfps = float(self.params.get('boutframes_video_fps', 30) or 30)
-        if file_fps and abs(file_fps - vfps) > 0.5:
+        # The frame -> sample conversion uses this subject's own video rate,
+        # taken from the ABEL file.  Using the project-wide setting instead
+        # squeezed a 6 fps track into its first fifth of the session (velocity
+        # 5x) whenever a project mixed cameras.  Say so when they differ, since
+        # boutframes from another source for this subject follow the file too.
+        vfps = self._video_fps(subject_id)
+        project_fps = self._video_fps(None)
+        if abs(vfps - project_fps) > 0.5:
             self.log_message(
-                f"    Warning: ABEL position file implies {file_fps:.2f} fps but "
-                f"'Boutframes video FPS' is {vfps:.2f}. The position track AND the "
-                f"boutframes are being stretched by {file_fps / vfps:.3f}x -- correct "
-                f"that setting if {file_fps:.2f} is the true video rate.")
+                f"    Using this file's video rate, {vfps:.2f} fps, instead of the project's "
+                f"'Boutframes video FPS' ({project_fps:g}) for {subject_id}'s position "
+                f"track, boutframes and session bounds.")
 
         # Photometry sample index -> video frame: the inverse of the boutframe
         # transform, which is what keeps the two exports locked together.
@@ -29110,7 +29200,7 @@ For detailed documentation, see: TTL_FILE_GUIDE.md"""
             seconds = float(seconds)
         except (TypeError, ValueError):
             return None
-        vfps = float(self.params.get('boutframes_video_fps', 30) or 30)
+        vfps = self._video_fps(subject_id)
         if not np.isfinite(seconds) or seconds <= 0 or vfps <= 0:
             return None
         return int(np.floor(seconds * vfps + 1e-6)) + 1
@@ -29202,7 +29292,7 @@ For detailed documentation, see: TTL_FILE_GUIDE.md"""
         if not start_frame and end_frame is None:
             return start_row, end_row
 
-        vfps = float(self.params.get('boutframes_video_fps', 30) or 30)
+        vfps = self._video_fps(subject_id)
         if vfps <= 0:
             self.log_message(
                 f"  Session bounds for {subject_id} not applied: video FPS is {vfps}.")
@@ -29430,7 +29520,7 @@ For detailed documentation, see: TTL_FILE_GUIDE.md"""
         # Video frames -> photometry samples.  Rounding is deferred to the end so
         # the rate conversion and the start offset do not each cost half a sample.
         if self._boutframe_fps_scaling(subject_id):
-            vfps = float(self.params.get('boutframes_video_fps', 30))
+            vfps = self._video_fps(subject_id)
             pfps = subject_data.get('photometry_fps', getattr(self, 'detected_photometry_fps', None))
             if pfps and vfps > 0 and abs(float(pfps) - vfps) > 0.1:
                 frames = frames * (float(pfps) / vfps)
@@ -29491,7 +29581,7 @@ For detailed documentation, see: TTL_FILE_GUIDE.md"""
 
         # Undo the sample-rate conversion
         if self._boutframe_fps_scaling(subject_id):
-            vfps = float(self.params.get('boutframes_video_fps', 30))
+            vfps = self._video_fps(subject_id)
             pfps = subject_data.get('photometry_fps', getattr(self, 'detected_photometry_fps', None))
             if pfps and vfps > 0 and abs(float(pfps) - vfps) > 0.1:
                 frames = frames * (vfps / float(pfps))
@@ -29813,7 +29903,7 @@ For detailed documentation, see: TTL_FILE_GUIDE.md"""
             # the extracted windows align correctly.
             _scale_factor = 1.0
             if self._boutframe_fps_scaling(subject_id):
-                _video_fps = float(self.params.get('boutframes_video_fps', 30))
+                _video_fps = self._video_fps(subject_id)
                 _photo_fps = getattr(self, 'detected_photometry_fps', None)
                 # Allow per-subject override stored during processing
                 _photo_fps = self.processed_data.get(subject_id, {}).get('photometry_fps', _photo_fps)
@@ -31523,7 +31613,7 @@ For detailed documentation, see: TTL_FILE_GUIDE.md"""
             boutframes_file, sheet, behavior) or sheet
 
         # ── Compute scale factor ──────────────────────────────────────
-        video_fps = float(self.params.get('boutframes_video_fps', 30))
+        video_fps = self._video_fps(subject)
         photo_fps = getattr(self, 'detected_photometry_fps', None)
         # Also look in processed_data in case it was saved there
         if photo_fps is None:
