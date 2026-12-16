@@ -32,6 +32,7 @@ import openpyxl
 from openpyxl import Workbook, load_workbook
 
 import tracy_glossary
+import tracy_video_tab
 
 # On Windows, every child process the GUI spawns (git, pip, …) briefly flashes
 # its own console window. Passing this flag suppresses it. CREATE_NO_WINDOW
@@ -42,8 +43,8 @@ SUBPROCESS_NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
 # Single source of truth for the application version. Referenced by the
 # Welcome tab, the Info/Changelog tab, and the System Check tab so the
 # displayed version only ever needs to be updated in one place.
-APP_VERSION = "1.37.1"
-APP_VERSION_DATE = "December 4, 2026"
+APP_VERSION = "1.38.0"
+APP_VERSION_DATE = "December 16, 2026"
 
 # ── Shared UI layout constants ──────────────────────────────────────────────
 # A single source of truth for sizing so every tab looks cohesive.
@@ -2621,6 +2622,10 @@ class FPAnalysisGUI:
             # project can mix cameras.  Filled in by processing; subjects not
             # listed use boutframes_video_fps.
             'subject_video_fps': {},
+            # Video tab: each recording's video file and how it lines up with the
+            # photometry, and the look last used for exported clips.
+            'video_files': {},
+            'video_export': {},
             # Spike/transient detection parameters for GCaMP fiber photometry
             'spike_threshold_mad': 2.5,  # MAD-based threshold (2.0–3.0 MADs)
             'spike_min_width': 2,        # Minimum event width in frames (~67ms at 30fps; fast GCaMP8)
@@ -4017,6 +4022,7 @@ class FPAnalysisGUI:
         self.create_decision_probability_tab()
         self.create_kinematics_tab()
         self.create_signal_linkage_tab()
+        self.create_video_tab()
         # Info-group subtabs
         self.create_info_tab()
         self.create_system_tab()
@@ -7768,6 +7774,12 @@ class FPAnalysisGUI:
         # Initial refresh
         self.refresh_exclusions_list()
         
+    def create_video_tab(self):
+        """Video beside its trace, aligned, with clip export (tracy_video_tab)."""
+        tab = ttk.Frame(self.data_notebook)
+        self.data_notebook.add(tab, text="Video")
+        self.video_tab = tracy_video_tab.VideoTab(self, tab)
+
     def create_visualization_tab(self):
         """Tab for data visualization.
 
@@ -17151,6 +17163,23 @@ Based on: FP_Behavior_Agnostic_BoutCollector_GCAMP.m
 
 Version {APP_VERSION}  •  {APP_VERSION_DATE}
 ────────────────────────────────────────────────────────────────────────────────
+  • New: Video tab (Data → Video). Plays a recording's video in step
+    with its trace: click the trace to see that moment, zoom, step by
+    frame, change speed, or jump from bout to bout. Add one video, or a
+    folder whose files are matched to recordings by name.
+  • New: Video: "Match a Moment" lines the video up with the trace by
+    eye, and a second match corrects drift. Behavior files that log a
+    time for every video frame are used automatically. This moves the
+    video only; bouts and analyses are not changed.
+  • New: Video: export selected stretches as MP4 or GIF, with the trace
+    below, above, beside or on top of the video, at a chosen size and
+    speed and with a live preview. Several clips can be saved at once.
+  • New: Video: the two optional tools this needs (OpenCV and ffmpeg)
+    can be installed from the tab with one button. The rest of TRACY
+    works without them.
+
+Version 1.37.1  •  December 4, 2026
+────────────────────────────────────────────────────────────────────────────────
   • Fix: Projects that mix camera frame rates. Each ABEL position file
     now sets its own subject's video FPS, read from the file, for the
     position track, boutframes and session bounds. Before, every file
@@ -19223,6 +19252,7 @@ For detailed documentation, see: TTL_FILE_GUIDE.md"""
         # Video rates read from the last project's ABEL files, keyed by the
         # same reusable subject IDs.
         self.params['subject_video_fps'] = {}
+        self.params['video_files'] = {}
 
         # Clear all behavior dropdowns so stale behaviors from the prior project
         # don't appear in the new project's UI.
@@ -19901,6 +19931,7 @@ For detailed documentation, see: TTL_FILE_GUIDE.md"""
             # Likewise the per-subject video rates: they describe this
             # project's files, not the last one's.
             self.params['subject_video_fps'] = {}
+            self.params['video_files'] = {}
             # Update all parameters, keeping defaults for any new ones not in saved config
             for key, value in loaded_params.items():
                 if key in self.params:
@@ -31953,6 +31984,8 @@ For detailed documentation, see: TTL_FILE_GUIDE.md"""
         for i, subject in enumerate(sorted_subjects):
             if subject in selected_subjects:
                 self.viz_subject_listbox.selection_set(i)
+        if hasattr(self, 'video_tab'):
+            self.video_tab.refresh_subjects()
 
         # The group-mode listboxes are subject pools too, so they go stale the
         # moment the loaded set changes -- not only when factors are edited.

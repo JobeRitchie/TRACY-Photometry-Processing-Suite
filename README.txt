@@ -6,7 +6,7 @@ with optional behavior synchronization and a broad set of built-in analyses.
 Built with Python/Tkinter; everything runs locally in a single GUI.
 
 Created by Jobe Ritchie - Kash Lab, University of North Carolina at Chapel Hill.
-Version 1.37.0.
+Version 1.38.0.
 
 
 Getting Started
@@ -29,6 +29,8 @@ Requirements
 - Git
 - Dependencies listed in requirements.txt: pandas, numpy, scipy, matplotlib,
   openpyxl, statsmodels (tkinter ships with standard Python).
+- Optional, for the Data > Video tab only: OpenCV (plays videos) and ffmpeg
+  (saves clips). The tab installs both for you with one button.
 
 
 Features

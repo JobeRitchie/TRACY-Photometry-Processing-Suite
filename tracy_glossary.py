@@ -241,6 +241,21 @@ ENTRIES: tuple = (
        to a fast change in the signal, and whether that happens on most
        bouts or only on average.""",
        see=("link:Onset linkage",)),
+    _e("tab:Video", "Video", "Data > Video",
+       """Plays a recording's video next to its trace. Click anywhere on the
+       trace to see that moment, drag across it to select a stretch, and
+       export the stretch as an MP4 or GIF with the trace below, above,
+       beside or on top of the video.
+
+       The video and photometry are assumed to have started together, unless
+       the behavior file logged a time for every video frame, in which case
+       those times are used. To correct the alignment, pause on something you
+       can recognize, press Match a Moment, and click the same moment on the
+       trace. Matching a second moment, at least a minute away, also corrects
+       a video that slowly drifts out of step.
+
+       This alignment moves the video in this tab only. It does not move
+       bouts: use Bout Frames Editor > Per-Subject Shifts for that."""),
     _e("tab:Overview", "Info: Overview", "Info > Overview",
        """Reference pages: required files and naming, the recommended
        workflow and troubleshooting."""),
