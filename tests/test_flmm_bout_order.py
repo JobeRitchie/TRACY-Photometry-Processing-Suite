@@ -76,10 +76,25 @@ def test_interaction_terms_recover_each_group_slope():
     assert np.allclose(terms['slope_diff']['beta'], -0.2, atol=0.02)
     assert np.allclose(terms['slope_pooled']['beta'], -0.1, atol=0.02)
     assert terms['slope_diff']['tested'] and terms['slope_diff']['sig_simultaneous'].all()
-    assert not terms['slope_ref']['sig_pointwise'].any()
+    assert not terms['slope_ref']['sig_simultaneous'].any()
     # The tested term is the same coefficient the main β(t) reports.
     b, _ = app._flmm_smooth(fit['beta'], fit['se'])
     assert np.allclose(terms['slope_diff']['beta'], b)
+
+
+def test_flat_group_slope_is_flagged_no_more_than_the_band_allows():
+    """CTRL has no slope: single timepoints may cross at about 5%, not more."""
+    rate = []
+    for seed in range(40):
+        store, s2g = _interaction_data(seed)
+        app = _app(store)
+        Z, S, Gr, O, _ = app._collect_flmm_traces(list(store), 'Approach', 'G0', s2g,
+                                                  max_bouts=None)
+        fit = app._fit_timecourse(Z, S, Gr, O, 'interaction', ref_level='CTRL',
+                                  log=lambda m: None)
+        t = app._flmm_term_test(fit, [0, 0, 1, 0])
+        rate.append((np.abs(t['beta'] / t['se']) > t['c_point']).mean())
+    assert np.mean(rate) < 0.08
 
 
 def test_workbook_has_bout_data_and_predictions():

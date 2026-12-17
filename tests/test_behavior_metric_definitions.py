@@ -80,3 +80,47 @@ def test_percent_open_is_of_tracked_time():
     assert m['Percent_Time_Open'] == 50.0
     assert m['Percent_Tracked'] == 50.0
     assert m['Analyzed_Duration_sec'] == 10.0
+
+
+def _latency(app, zones, seconds=None):
+    zones = app._clean_zone_sequence(zones, int(0.5 * FPS))
+    if seconds is None:
+        seconds = np.arange(len(zones)) / FPS
+    return app._open_arm_latency_metrics(zones, seconds)
+
+
+def test_open_arm_latency_is_the_first_entry_into_either_arm():
+    app = _app()
+    app.zones['open_other'] = dict(x_min=30, x_max=46, y_min=0, y_max=30, category='open')
+    for first, second in (('open_other', 'open_proximal'), ('open_proximal', 'open_other')):
+        m = _latency(app, _seq(('closed_arm', 30), ('center', 20), (first, 20),
+                               ('center', 20), (second, 20)))
+        assert m == {'Latency_to_Open_Arm_sec': 5.0, 'Started_in_Open_Arm': 0}
+
+
+def test_open_arm_latency_ignores_visits_too_short_to_count():
+    m = _latency(_app(), _seq(('center', 20), ('open_proximal', 2), ('center', 20),
+                              ('open_proximal', 20)))
+    assert m['Latency_to_Open_Arm_sec'] == 4.2
+
+
+def test_open_arm_latency_is_blank_without_an_entry():
+    m = _latency(_app(), _seq(('closed_arm', 30), ('center', 20)))
+    assert np.isnan(m['Latency_to_Open_Arm_sec'])
+
+
+def test_starting_on_the_open_arm_is_flagged_and_not_an_entry():
+    # Stepping along the arm is not an entry either.
+    m = _latency(_app(), _seq(('open_proximal', 20), ('open_distal', 20), ('center', 20),
+                              ('open_proximal', 20)))
+    assert m == {'Latency_to_Open_Arm_sec': 6.0, 'Started_in_Open_Arm': 1}
+
+
+def test_open_arm_latency_reads_the_clock_not_the_row_count():
+    zones = _seq(('center', 20), ('open_proximal', 20))
+    m = _latency(_app(), zones, 100.0 + np.arange(40) / 5.0)
+    assert m['Latency_to_Open_Arm_sec'] == 4.0
+
+
+def test_open_arm_latency_is_only_for_the_plus_maze():
+    assert _latency(_app('OFT'), _seq(('center', 20))) == {}

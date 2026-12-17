@@ -5,7 +5,7 @@ with optional behavior synchronization and a broad set of built-in analyses.
 Built with Python/Tkinter; everything runs locally in a single GUI.
 
 *Created by Jobe Ritchie, Kash Lab, University of North Carolina at Chapel Hill.*
-Version 1.38.0.
+Version 1.39.0.
 
 ## Getting Started
 - Install [Git](https://git-scm.com/install/windows)
@@ -50,6 +50,16 @@ Version 1.38.0.
   traces by bout number and report each group's own slope beside the tested
   term; **Export ▾ → FLMM data export (Excel)…** saves every term, the
   per-bout input matrix, and observed vs model-predicted traces per bout number.
+- **FLMM scan**: one run tests every behavior and channel against baseline,
+  across bouts, between behaviors and between channels, in parallel. For every
+  factor you tick (treatment, sex...) it also tests the response and the change
+  across bouts within each level, and whether the levels differ. Untick a level
+  (a control virus, say) to leave those animals out; the project's channel
+  exclusions are applied by default. The result is an overview grid, a ranked list
+  of findings in plain words with their time windows, and a map of when each
+  effect occurs; double-click a finding for its traces and bands. Results are
+  FDR-corrected within each question and factor, and comparisons with too few animals are
+  listed as not testable. (Same menu → **Scan all comparisons…**)
 - **Coherence / connectivity**: spectral coherence between channels (Morlet
   wavelet or Welch): static, sliding, bout-epoch, and group comparisons.
 - **Spike analysis**: MAD-based detection of calcium transients with rate,
@@ -123,10 +133,9 @@ edit to the design; reselect it and it comes back.
 
 The FLMM time-course feature ships with two engines:
 
-- **Python FUI (default, no setup):** always available. The effect estimate
-  β(t) matches R `lme4`/`fastFMM` to ~1e-14; the confidence bands use a GLS
-  subject-clustered coefficient covariance and land within ~5–10% of `fastFMM`
-  (the small-sample correction and spline covariance-smoothing differ).
+- **Python FUI (default, no setup):** always available. β(t) is the REML
+  estimate at each timepoint; the confidence bands come from the spread between
+  animals and allow for how few there are, so they can differ from `fastFMM`'s.
 - **R `fastFMM` (exact):** if R and the `fastFMM` package are installed, TRACY
   detects them automatically and offers an *"R fastFMM (exact)"* engine in the
   Time-Course Statistics dialog, producing bit-exact `fui()` results.

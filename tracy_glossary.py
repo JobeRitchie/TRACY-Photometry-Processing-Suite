@@ -151,7 +151,13 @@ ENTRIES: tuple = (
        animal stays at least "Min time in zone" and at least "Min time
        between entries" has passed since the last one. Percentages are of
        tracked time. With "Use time bins" the same numbers are computed for
-       each bin of the session.""",
+       each bin of the session.
+       Latency_to_Open_Arm_sec (EPM only) is the time from the start of the
+       analyzed session to the first entry into either open arm. It is nan
+       for an animal that never entered one, and plots leave that animal out.
+       An animal already on an open arm at the start has
+       Started_in_Open_Arm = 1 and its latency is to its next entry. With time
+       bins, every bin repeats the session's latency.""",
        read="""Press Calculate Metrics to fill the table, then Visualize
        Data to plot any column or one of the summary views.""",
        see=("behav:Time in Each Zone", "behav:Entries into Each Zone",
@@ -844,7 +850,13 @@ ENTRIES: tuple = (
        """A statistical test at every time point of the bout window,
        rather than on one summary number. The plot is an effect curve over
        time with two bands around it, and marks the times where the effect
-       is reliably different from zero.""",
+       is reliably different from zero. "Scan all comparisons" runs every
+       question for every behavior and channel and lists where effects are:
+       "effect" holds after correcting for all comparisons of that question,
+       "suggestive" does not. It can leave out factor levels, and its "By
+       factor" views show each level beside the difference between levels. An
+       effect in one level only is not a difference unless the difference
+       itself is an effect.""",
        calc="""At each time point a mixed model is fitted to all bouts,
        with a random intercept per animal so that an animal's many bouts
        are not treated as independent. The curve, written beta(t), is the

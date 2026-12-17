@@ -31,6 +31,8 @@ from pathlib import Path
 import openpyxl
 from openpyxl import Workbook, load_workbook
 
+import tracy_flmm_scan
+import tracy_flmm_scan_ui
 import tracy_glossary
 import tracy_video_tab
 
@@ -43,8 +45,8 @@ SUBPROCESS_NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
 # Single source of truth for the application version. Referenced by the
 # Welcome tab, the Info/Changelog tab, and the System Check tab so the
 # displayed version only ever needs to be updated in one place.
-APP_VERSION = "1.38.0"
-APP_VERSION_DATE = "December 16, 2026"
+APP_VERSION = "1.39.0"
+APP_VERSION_DATE = "December 17, 2026"
 
 # ── Shared UI layout constants ──────────────────────────────────────────────
 # A single source of truth for sizing so every tab looks cohesive.
@@ -2322,7 +2324,7 @@ class ZoneEditor:
             self.highlight_selected_zone()
 
 
-class FPAnalysisGUI:
+class FPAnalysisGUI(tracy_flmm_scan_ui.FLMMScanMixin):
     @staticmethod
     def _resolve_asset(name):
         """Path to a bundled asset, working both as a script and a PyInstaller bundle."""
@@ -17163,6 +17165,28 @@ Based on: FP_Behavior_Agnostic_BoutCollector_GCAMP.m
 
 Version {APP_VERSION}  •  {APP_VERSION_DATE}
 ────────────────────────────────────────────────────────────────────────────────
+  • New: FLMM scan (Bout Analysis → Plot ▾ → Time-Course Statistics →
+    Scan all comparisons…). One run tests every behavior and channel
+    against baseline, across bouts, between behaviors and between
+    channels, and shows where the effects are: an overview grid, a
+    ranked list in plain words, and a map of when each occurs.
+    Double-click a finding for its traces and bands.
+  • New: FLMM scan: every factor you tick (treatment, sex...) is tested
+    within each level and between levels, for the response and for its
+    change across bouts. Untick a level, such as a control virus, to
+    leave those animals out. Project exclusions apply by default.
+  • Changed: Python FLMM (single, factor and pairwise) uses a new, much
+    faster fitter that no longer stops before converging. Its bands now
+    come from the spread between animals and allow for few animals and
+    unequal bout counts, which used to give false positives. Results
+    can differ from earlier versions, so rerun any you plan to report.
+    The R engine's fits and bands are unchanged.
+  • New: EPM: latency to the first open-arm entry, in seconds, with a
+    flag for animals that started on an open arm. It is blank when the
+    animal never entered one.
+
+Version 1.38.0  •  December 16, 2026
+────────────────────────────────────────────────────────────────────────────────
   • New: Video tab (Data → Video). Plays a recording's video in step
     with its trace: click the trace to see that moment, zoom, step by
     frame, change speed, or jump from bout to bout. Add one video, or a
@@ -27177,6 +27201,12 @@ For detailed documentation, see: TTL_FILE_GUIDE.md"""
                     else:
                         zones.append('unknown')
                 
+                # Row times for latencies: row count over the measured row rate,
+                # replaced below by the recording's clock where it covers the
+                # rows, since a camera that dropped frames has no single rate.
+                row_seconds = np.arange(len(beh_synced)) / (
+                    self._beh_row_rate(subject, data) or fps)
+
                 # Analyze the recorded session, not the whole behavior file. The
                 # camera often runs on for minutes after the photometry stops, by
                 # a different amount for every animal, and every time, entry and
@@ -27192,6 +27222,13 @@ For detailed documentation, see: TTL_FILE_GUIDE.md"""
                         x_coords, y_coords = x_coords[_lo:_hi], y_coords[_lo:_hi]
                         velocity = velocity[_lo:_hi]
                         dist_x, dist_y = dist_x[_lo:_hi], dist_y[_lo:_hi]
+                        row_seconds = row_seconds[_lo:_hi]
+                        if beh_synced.shape[1] > _vel_col:
+                            _clock = beh_synced[_lo:_hi, _vel_col - 1].astype(float) * 60.0
+                            _ok = np.flatnonzero(np.isfinite(_clock))
+                            if len(_ok) > 1 and _clock[_ok[-1]] > _clock[_ok[0]]:
+                                row_seconds = np.interp(np.arange(len(_clock)),
+                                                        _ok, _clock[_ok])
 
                 self.behav_distance_samples[subject] = {
                     'x': np.array(dist_x, dtype=float),
@@ -27208,11 +27245,15 @@ For detailed documentation, see: TTL_FILE_GUIDE.md"""
 
                 total_frames = len(zones)
                 total_time = total_frames / fps
+                # One value per session, repeated in every time bin: a latency
+                # restarted at each bin would not be the latency to enter.
+                latency_metrics = self._open_arm_latency_metrics(zones, row_seconds)
 
                 if not use_bins:
                     # Calculate metrics for entire session
                     metrics = self._calculate_session_metrics(zones, x_coords, y_coords, velocity, 
                                                               fps, distal_threshold, total_time)
+                    metrics.update(latency_metrics)
                     metrics['Subject'] = subject
                     metrics['Time_Bin'] = 'Full Session'
                     self.behavioral_results.append(metrics)
@@ -27233,6 +27274,7 @@ For detailed documentation, see: TTL_FILE_GUIDE.md"""
                         
                         metrics = self._calculate_session_metrics(bin_zones, bin_x, bin_y, bin_vel,
                                                                   fps, distal_threshold, bin_time)
+                        metrics.update(latency_metrics)
                         metrics['Subject'] = subject
                         metrics['Time_Bin'] = f"{bin_idx * bin_size}-{(bin_idx + 1) * bin_size}s"
                         self.behavioral_results.append(metrics)
@@ -27294,6 +27336,27 @@ For detailed documentation, see: TTL_FILE_GUIDE.md"""
                 if not changed:
                     break
         return zones
+
+    def _open_arm_latency_metrics(self, zones, seconds):
+        """Latency to the first open-arm entry, either arm; empty off the EPM.
+
+        ``zones`` is the cleaned sequence for the whole analyzed session and
+        ``seconds`` the time of each of its rows.  An entry is the same event
+        ``Open_Arm_Entries`` counts: a step into any open zone from outside the
+        open arms.  An animal already on an open arm in the first row has not
+        been seen to enter it, so its latency is to the next entry and
+        ``Started_in_Open_Arm`` marks it.  No entry gives NaN, not the session
+        length.
+        """
+        if self.params.get('maze_type', 'EPM') not in ('EPM', 'EPM_Complex'):
+            return {}
+        open_zones = {name for name, zone in self.zones.items()
+                      if zone.get('category') in ('open', 'open_proximal', 'open_distal')}
+        on_open = np.array([z in open_zones for z in zones], dtype=bool)
+        entries = np.flatnonzero(on_open[1:] & ~on_open[:-1]) + 1
+        latency = float(seconds[entries[0]] - seconds[0]) if len(entries) else np.nan
+        return {'Latency_to_Open_Arm_sec': latency,
+                'Started_in_Open_Arm': int(on_open[0]) if len(on_open) else 0}
 
     def _calculate_session_metrics(self, zones, x_coords, y_coords, velocity, fps, distal_threshold, total_time):
         """Calculate behavioral metrics for a session or time bin"""
@@ -27777,6 +27840,8 @@ For detailed documentation, see: TTL_FILE_GUIDE.md"""
                             subj = result.get('Subject', 'Unknown')
                             time_bin = result.get('Time_Bin', '')
                             value = result.get(metric, 0)
+                            if pd.isna(value):
+                                continue    # undefined for this animal, e.g. never entered
                             
                             if subject_to_group and subj in subject_to_group:
                                 group_name = subject_to_group[subj]
@@ -27857,6 +27922,8 @@ For detailed documentation, see: TTL_FILE_GUIDE.md"""
                         for result in self._behav_view_results():
                             subj = result.get('Subject', 'Unknown')
                             value = result.get(metric, 0)
+                            if pd.isna(value):
+                                continue    # undefined for this animal, e.g. never entered
                             
                             if subject_to_group and subj in subject_to_group:
                                 group_name = subject_to_group[subj]
@@ -27898,7 +27965,7 @@ For detailed documentation, see: TTL_FILE_GUIDE.md"""
                         
                         if plot_type == 'histogram':
                             # Histogram
-                            ax.hist(values, bins=15, color=self.colors['accent_blue'], 
+                            ax.hist([v for v in values if not pd.isna(v)], bins=15, color=self.colors['accent_blue'], 
                                    edgecolor='black', alpha=0.7)
                             ax.set_xlabel(metric.replace('_', ' '), fontsize=12, fontweight='bold')
                             ax.set_ylabel('Frequency', fontsize=12, fontweight='bold')
@@ -41597,14 +41664,11 @@ For detailed documentation, see: TTL_FILE_GUIDE.md"""
     # Implements the engine of Functional Linear Mixed Models (the fastFMM
     # R package): "Fast Univariate Inference" (FUI):
     #   1. fit a linear mixed model  z(t) ~ predictors + (1|subject)  at every
-    #      timepoint of the bout window (statsmodels MixedLM),
+    #      timepoint of the bout window (REML, all timepoints at once),
     #   2. smooth the coefficient trace beta(t) across time (Savitzky-Golay),
     #   3. build pointwise + simultaneous (multiple-comparison-corrected)
     #      confidence bands so we can see *when* an effect is significant.
-    # Pure-Python: step 1 matches fastFMM exactly; steps 2-3 are close
-    # approximations (spline -> savgol, analytic joint CI -> Gaussian
-    # max-statistic band). Structured so an optional R/fastFMM backend can be
-    # slotted into _fit_timecourse later without UI change.
+    # Steps 1 and 3 live in tracy_flmm_scan, which the scan also uses.
 
     @staticmethod
     def _flmm_bout_numbers(entry, channel, n):
@@ -41830,181 +41894,57 @@ For detailed documentation, see: TTL_FILE_GUIDE.md"""
 
     def _fit_timecourse(self, Z, subjects, groups, orders, reference, ref_level=None,
                         progress=None, log=None):
-        """FUI step 1: fit a random-intercept mixed model at every timepoint.
+        """FUI step 1: random-intercept REML model at every timepoint.
 
-        ``ref_level`` (optional) names the baseline level of the 2-level factor
-        for between-groups / contrast designs, so β(t) = (other level) − (ref).
+        ``ref_level`` names the baseline level of the 2-level factor, so
+        β(t) = (other level) − (ref).  ``progress(frac, detail)`` and ``log`` let
+        a worker thread report through its queue instead of touching Tk.
 
-        ``progress(frac, detail)`` (optional) is called as the per-timepoint fits
-        advance; ``log`` (optional) replaces self.log_message so a worker thread
-        can route messages through the progress queue instead of touching Tk.
-
-        Returns a dict with the coefficient-of-interest trace plus the pieces
-        needed to build the GLS coefficient covariance:
-            beta, se (length-L), n_subjects, X, subj_codes, coef_idx,
-            eta (n x L marginal residuals), tau2, sig2 (length-L variance comps).
-        On non-convergence at a timepoint, falls back to OLS (tau2=0). A single
-        subject drops the random effect entirely.
-
-        Validated: these per-timepoint estimates match R lme4/fastFMM betaTilde
-        to ~1e-14 (see flmm_validation/RESULTS.md).
+        The fit itself is ``tracy_flmm_scan.fit_timecourse``, shared with the
+        scan; see there for the returned keys.
         """
-        import warnings
-        import statsmodels.api as sm
-
         log = log or self.log_message
-        n, L = Z.shape
+        if progress is not None:
+            progress(0.1, "fitting every timepoint")
         # Grouping is by animal, so an animal's repeated sessions share one
         # random intercept instead of being treated as independent subjects.
-        subj_codes, n_subjects, _ = self.cluster_codes(subjects, log=log)
-
-        # Design X (constant across timepoints); coef_idx = column of interest.
-        cols = [np.ones(n)]
-        coef_idx = 0
-        if reference == 'across_bouts':
-            cols.append(orders - np.nanmean(orders))
-            coef_idx = 1
-        elif reference in ('between_groups', 'interaction'):
-            glabels = sorted(set(g for g in groups.tolist() if g is not None))
-            # Baseline = caller-chosen reference level if given, else alphabetical.
-            g_ref = ref_level if (ref_level is not None and ref_level in glabels) else glabels[0]
-            gd = np.array([0.0 if g == g_ref else 1.0 for g in groups])
-            if reference == 'between_groups':
-                cols.append(gd)
-                coef_idx = 1
-            else:  # interaction
-                oc = orders - np.nanmean(orders)
-                cols += [gd, oc, gd * oc]
-                coef_idx = 3
-        X = np.column_stack(cols)
-        p = X.shape[1]
-
-        beta = np.full(L, np.nan)
-        se = np.full(L, np.nan)
-        # Every fixed effect and its covariance, so derived terms (each group's
-        # own bout-order slope) can be read off the same fit.
-        betas_all = np.full((p, L), np.nan)
-        cov_all = np.full((L, p, p), np.nan)
-        eta = np.full((n, L), np.nan)
-        tau2 = np.zeros(L)
-        sig2 = np.full(L, np.nan)
-        use_mixed = n_subjects >= 2
-        fallback_logged = False
-
-        for t in range(L):
-            if progress is not None and (t % 8 == 0 or t == L - 1):
-                progress(t / max(1, L - 1), f"fitting timepoint {t + 1}/{L}")
-            y = Z[:, t]
-            mask = np.isfinite(y)
-            if mask.sum() < p + 1:
-                continue
-            yt, Xt, gt = y[mask], X[mask], subj_codes[mask]
-            fp = None
-            if use_mixed and len(set(gt.tolist())) >= 2:
-                # Some optimizers occasionally converge to a degenerate solution
-                # (random effect collapses, SE explodes to ~1e6, beta wild) while
-                # others fit cleanly. Try several and keep the one with the
-                # smallest finite SE; stop early once a sane (<= SANE_SE) fit is
-                # found. Guards against accepting a "converged" garbage fit.
-                SANE_SE = 1e3
-                best = None  # (se_val, fp, tau2, sig2, cov)
-                for meth in ('bfgs', 'lbfgs', 'cg', 'powell'):
-                    try:
-                        with warnings.catch_warnings():
-                            warnings.simplefilter('ignore')
-                            mdf = sm.MixedLM(yt, Xt, groups=gt).fit(
-                                method=meth, maxiter=200, disp=False)
-                            fp_try = np.asarray(mdf.fe_params, float)
-                            s_try = float(mdf.bse_fe[coef_idx])
-                            t2 = max(float(np.asarray(mdf.cov_re)[0, 0]), 0.0)
-                            s2 = float(mdf.scale)
-                            cv = np.asarray(mdf.cov_params(), float)[:p, :p]
-                        if (np.all(np.isfinite(fp_try)) and np.isfinite(s_try)
-                                and s_try > 0 and np.isfinite(s2) and s2 > 0):
-                            if best is None or s_try < best[0]:
-                                best = (s_try, fp_try, t2, s2, cv)
-                            if s_try <= SANE_SE:
-                                break
-                    except Exception:
-                        pass
-                if best is not None and best[0] <= SANE_SE:
-                    s_try, fp, t2, s2, cv = best
-                    beta[t], se[t] = fp[coef_idx], s_try
-                    tau2[t], sig2[t] = t2, s2
-                    cov_all[t] = cv
-            if fp is None:
-                try:
-                    with warnings.catch_warnings():
-                        warnings.simplefilter('ignore')
-                        ols = sm.OLS(yt, Xt).fit()
-                    fp = np.asarray(ols.params, float)
-                    beta[t], se[t] = fp[coef_idx], float(ols.bse[coef_idx])
-                    cov_all[t] = np.asarray(ols.cov_params(), float)
-                    tau2[t] = 0.0
-                    dof = max(1, int(mask.sum()) - p)
-                    sig2[t] = float(np.sum(ols.resid ** 2) / dof)
-                    if use_mixed and not fallback_logged:
-                        fallback_logged = True
-                        log("FLMM: mixed model did not converge at some timepoints; "
-                            "used OLS fallback there.")
-                except Exception:
-                    continue
-            eta[mask, t] = yt - Xt @ fp   # marginal residuals for the cluster cov
-            betas_all[:, t] = fp
-
-        if not use_mixed and reference != 'zero':
+        codes, n_animals, _ = self.cluster_codes(subjects, log=log)
+        X, coef_idx, center = tracy_flmm_scan.design_matrix(
+            reference, len(Z), groups, orders, ref_level)
+        fit = tracy_flmm_scan.fit_timecourse(Z, X, codes, coef_idx)
+        fit['order_center'] = center
+        if n_animals < 2 and reference != 'zero':
             log("FLMM: single subject, random effect dropped (OLS).")
-        return {
-            'beta': beta, 'se': se, 'n_subjects': n_subjects,
-            'X': X, 'subj_codes': subj_codes, 'coef_idx': coef_idx,
-            'eta': eta, 'tau2': tau2, 'sig2': sig2,
-            'betas_all': betas_all, 'cov_all': cov_all,
-            'order_center': (float(np.nanmean(orders))
-                             if reference in ('across_bouts', 'interaction') else None),
-        }
+        if progress is not None:
+            progress(0.6, "building confidence bands")
+        return fit
 
-    @staticmethod
-    def _flmm_qn_from_cov(cov, n_sim=10000, seed=0):
-        """Joint multiplier qn: standardize cov->correlation, simulate
-        MVN(0, corr), take the 95th percentile of max|z|. This is exactly
-        fastFMM's joint-band procedure (validated to 0.3% on its own cov)."""
-        L = cov.shape[0]
-        d = np.sqrt(np.clip(np.diag(cov), 1e-12, None))
-        S = np.diag(1.0 / d)
-        corr = S @ cov @ S
-        corr = (corr + corr.T) / 2.0
-        w, V = np.linalg.eigh(corr)
-        w = np.clip(w, 1e-8, None)
-        corr = V @ np.diag(w) @ V.T
-        rng = np.random.default_rng(seed)
-        sim = rng.multivariate_normal(np.zeros(L), corr, size=n_sim, method='cholesky')
-        return float(np.percentile(np.max(np.abs(sim), axis=1), 95))
+    _FLMM_BACKEND = "Python FUI (REML, animal-clustered SE)"
+    _FLMM_BACKEND_FEW = "Python FUI (fewer than 3 animals: model SE, Bonferroni)"
 
-    @staticmethod
-    def _flmm_supt_pvalue(cov, t_obs, n_sim=10000, seed=0):
-        """Global sup-t (max-statistic) functional test that a coefficient/contrast
-        function differs from zero *anywhere* over the window, corrected across
-        time. The p-value companion of the simultaneous band: standardize cov to a
-        correlation matrix, simulate MVN(0, corr), and compare the observed
-        sup_t |β/se| against the null distribution of max|z|. Returns (p, c_star),
-        c_star being the 95th-percentile joint-band multiplier (== _flmm_qn_from_cov)."""
-        L = cov.shape[0]
-        d = np.sqrt(np.clip(np.diag(cov), 1e-12, None))
-        S = np.diag(1.0 / d)
-        corr = S @ cov @ S
-        corr = (corr + corr.T) / 2.0
-        w, V = np.linalg.eigh(corr)
-        w = np.clip(w, 1e-8, None)
-        corr = V @ np.diag(w) @ V.T
-        rng = np.random.default_rng(seed)
-        sim_max = np.max(np.abs(rng.multivariate_normal(
-            np.zeros(L), corr, size=n_sim, method='cholesky')), axis=1)
-        c_star = float(np.percentile(sim_max, 95))
-        if not np.isfinite(t_obs):
-            return 1.0, c_star
-        # +1 smoothing keeps the empirical p strictly > 0 (permutation-p convention)
-        p = (1.0 + float(np.sum(sim_max >= t_obs))) / (n_sim + 1.0)
-        return float(min(1.0, p)), c_star
+    def _flmm_term_test(self, fit, contrast):
+        """Smoothed curve, SE, band multiplier and whole-window p for one
+        combination of the model's coefficients.
+
+        With fewer than 3 animals there is no between-animal spread to estimate,
+        so the model's own SE with a Bonferroni band stands in.
+        """
+        if fit['n_subjects'] >= 3:
+            t = tracy_flmm_scan.test_term(fit, contrast)
+            if np.isfinite(t['p']):
+                return t
+        c = np.asarray(contrast, float)
+        with np.errstate(invalid='ignore'):
+            se = np.sqrt(np.einsum('i,tij,j->t', c, fit['cov_all'], c))
+        beta, se = self._flmm_smooth(c @ fit['betas_all'], se)
+        L = len(beta)
+        c_star = float(stats.norm.ppf(1 - 0.025 / max(1, L)))
+        with np.errstate(invalid='ignore', divide='ignore'):
+            t = np.abs(beta / se)
+        top = np.nanmax(t) if np.isfinite(t).any() else 0.0
+        return {'beta': beta, 'se': se, 'c_star': c_star, 'c_point': 1.96,
+                'sig': t > c_star,
+                'p': float(min(1.0, 2 * L * stats.norm.sf(top)))}
 
     @staticmethod
     def _bh_fdr(pvals):
@@ -42020,261 +41960,29 @@ For detailed documentation, see: TTL_FILE_GUIDE.md"""
         out[order] = np.clip(ranked, 0.0, 1.0)
         return out
 
-    def _flmm_gls_cov(self, fit, contrast=None):
-        """GLS subject-clustered (CR0) covariance of the coefficient function.
-
-        a_i(t) = [ inv(X'V(t)^-1 X) X_i' V_i(t)^-1 eta_i(t) ]_k ; Cov = A'A,
-        with V_i = sig2 I + tau2 11' (random intercept) inverted via
-        Sherman-Morrison. Captures the across-time correlation of beta_hat(t)
-        induced by shared subjects/bouts: the input fastFMM uses for its band.
-
-        *contrast* (length-p) bands a linear combination of the coefficients
-        instead of the coefficient of interest.
-        """
-        X = fit['X']; subj_codes = fit['subj_codes']
-        eta = fit['eta']; tau2 = fit['tau2']; sig2 = fit['sig2']
-        coef_idx = fit['coef_idx']
-        n, L = eta.shape
-        p = X.shape[1]
-        subs = np.unique(subj_codes)
-        cvec = np.zeros(p)
-        if contrast is None:
-            cvec[coef_idx] = 1.0
-        else:
-            cvec[:] = np.asarray(contrast, float)
-        A = np.zeros((len(subs), L))
-        for t in range(L):
-            s2 = sig2[t]
-            if not (np.isfinite(s2) and s2 > 0):
-                continue
-            t2 = tau2[t] if np.isfinite(tau2[t]) else 0.0
-            XtViX = np.zeros((p, p))
-            pieces = []
-            for idx, si in enumerate(subs):
-                m = subj_codes == si
-                et_full = eta[m, t]
-                fin = np.isfinite(et_full)
-                if fin.sum() == 0:   # this subject has no usable bout at t
-                    continue
-                Xi = X[m][fin]; et = et_full[fin]; ni = Xi.shape[0]
-                ones = np.ones(ni)
-                c = t2 / (s2 + ni * t2)
-                Xi_Vinv = (Xi.T - c * np.outer(Xi.T @ ones, ones)) / s2  # p x ni
-                XtViX += Xi_Vinv @ Xi
-                pieces.append((idx, Xi_Vinv, et))
-            if not pieces:
-                continue
-            try:
-                B = np.linalg.pinv(XtViX)
-            except Exception:
-                continue
-            for idx, Xi_Vinv, et in pieces:
-                A[idx, t] = cvec @ (B @ (Xi_Vinv @ et))
-        return A.T @ A
-
-    def _flmm_python_qn(self, fit, Z, groups, reference, pointwise_only):
-        """Joint multiplier for the pure-Python engine. Uses the GLS coefficient
-        covariance when there are >= 3 subjects; otherwise falls back to the
-        residual-correlation proxy / Bonferroni. Returns (qn, method_label)."""
-        L = Z.shape[1]
-        if pointwise_only:
-            return 1.96, 'pointwise'
-        bonf = float(stats.norm.ppf(1 - 0.025 / max(1, L)))
-        if fit['n_subjects'] >= 3:
-            try:
-                cov = self._flmm_gls_cov(fit)
-                if np.all(np.isfinite(cov)) and np.any(np.diag(cov) > 0):
-                    qn = self._flmm_qn_from_cov(cov)
-                    if np.isfinite(qn) and qn > 0:
-                        return qn, 'GLS coefficient covariance'
-            except Exception:
-                pass
-        # Fallback for few subjects: residual-correlation proxy across timepoints
-        try:
-            Zc = Z.astype(float).copy()
-            if reference in ('between_groups', 'interaction') and groups is not None:
-                for g in set(groups.tolist()):
-                    m = (groups == g)
-                    if m.sum() > 0:
-                        Zc[m] -= np.nanmean(Zc[m], axis=0, keepdims=True)
-            else:
-                Zc -= np.nanmean(Zc, axis=0, keepdims=True)
-            with np.errstate(invalid='ignore', divide='ignore'):
-                R = np.corrcoef(np.nan_to_num(Zc, nan=0.0), rowvar=False)
-            if R.shape == (L, L) and np.all(np.isfinite(R)):
-                qn = self._flmm_qn_from_cov(R)
-                if np.isfinite(qn) and qn > 0:
-                    return qn, 'residual-correlation proxy (few subjects)'
-        except Exception:
-            pass
-        return bonf, 'Bonferroni (fallback)'
-
     def _fit_factor_timecourse(self, Z, subjects, factor, ref_level=None,
                                progress=None, log=None):
-        """Multi-level factor FUI: fit ONE model  Y ~ factor + (1|subject)  at
-        every timepoint and return EVERY coefficient (intercept = mean of the
-        reference level; each other = that level vs the reference). Matches
-        fastFMM's factor-variable analysis; bands pool the residual/random
-        structure across all levels (unlike separate pairwise fits).
+        """Multi-level factor FUI: ONE model  Y ~ factor + (1|animal)  at every
+        timepoint, returning every coefficient (intercept = mean of the reference
+        level; each other = that level vs the reference).
 
-        ``progress(frac, detail)`` (optional) is called as the per-timepoint fits
-        advance; ``log`` (optional) replaces self.log_message so a worker thread
-        can route messages through the progress queue instead of touching Tk.
-
-        Returns dict: betas (K x L), ses (K x L), coef_labels, ref_level, plus
-        eta / tau2 / sig2 / X / subj_codes / n_subjects for the GLS covariance.
+        Adds to the shared fit: betas and ses (coefficients x timepoints),
+        coef_labels and ref_level.
         """
-        import warnings
-        import statsmodels.api as sm
-        logf = log or self.log_message
-
-        n, L = Z.shape
-        # Grouping is by animal; see cluster_codes.
-        subj_codes, n_subjects, _ = self.cluster_codes(subjects, log=logf)
-
-        levels = sorted(set(str(f) for f in factor))
-        if ref_level is None or str(ref_level) not in levels:
-            ref_level = levels[0]
-        ref_level = str(ref_level)
-        other = [lev for lev in levels if lev != ref_level]
+        if progress is not None:
+            progress(0.1, "fitting every timepoint")
+        codes, n_animals, _ = self.cluster_codes(subjects, log=log or self.log_message)
         fac = np.array([str(f) for f in factor], dtype=object)
-
-        cols = [np.ones(n)]
-        for lev in other:
-            cols.append((fac == lev).astype(float))
-        X = np.column_stack(cols)
-        p = X.shape[1]
-        coef_labels = ['(Intercept)'] + other
-
-        betas = np.full((p, L), np.nan)
-        ses = np.full((p, L), np.nan)
-        eta = np.full((n, L), np.nan)
-        tau2 = np.zeros(L)
-        sig2 = np.full(L, np.nan)
-        use_mixed = n_subjects >= 2
-        SANE_SE = 1e3
-        fallback_logged = False
-
-        prog_every = max(1, L // 40)
-        for t in range(L):
-            if progress is not None and t % prog_every == 0:
-                progress(t / L, f"fitting mixed model: timepoint {t + 1}/{L}")
-            y = Z[:, t]
-            mask = np.isfinite(y)
-            if mask.sum() < p + 1:
-                continue
-            yt, Xt, gt = y[mask], X[mask], subj_codes[mask]
-            best = None  # (max_se, fp, bse, tau2, sig2)
-            if use_mixed and len(set(gt.tolist())) >= 2:
-                for meth in ('bfgs', 'lbfgs', 'cg', 'powell'):
-                    try:
-                        with warnings.catch_warnings():
-                            warnings.simplefilter('ignore')
-                            mdf = sm.MixedLM(yt, Xt, groups=gt).fit(
-                                method=meth, maxiter=200, disp=False)
-                            fp = np.asarray(mdf.fe_params, float)
-                            bse = np.asarray(mdf.bse_fe, float)
-                            t2 = max(float(np.asarray(mdf.cov_re)[0, 0]), 0.0)
-                            s2 = float(mdf.scale)
-                        if (np.all(np.isfinite(fp)) and np.all(np.isfinite(bse))
-                                and np.all(bse > 0) and np.isfinite(s2) and s2 > 0):
-                            mx = float(np.max(bse))
-                            if best is None or mx < best[0]:
-                                best = (mx, fp, bse, t2, s2)
-                            if mx <= SANE_SE:
-                                break
-                    except Exception:
-                        pass
-            if best is not None and best[0] <= SANE_SE:
-                _, fp, bse, t2, s2 = best
-                betas[:, t] = fp
-                ses[:, t] = bse
-                tau2[t], sig2[t] = t2, s2
-                eta[mask, t] = yt - Xt @ fp
-            else:
-                try:
-                    with warnings.catch_warnings():
-                        warnings.simplefilter('ignore')
-                        ols = sm.OLS(yt, Xt).fit()
-                    fp = np.asarray(ols.params, float)
-                    betas[:, t] = fp
-                    ses[:, t] = np.asarray(ols.bse, float)
-                    tau2[t] = 0.0
-                    dof = max(1, int(mask.sum()) - p)
-                    sig2[t] = float(np.sum(ols.resid ** 2) / dof)
-                    eta[mask, t] = yt - Xt @ fp
-                    if use_mixed and not fallback_logged:
-                        fallback_logged = True
-                        logf("FLMM factor: OLS fallback at some timepoints.")
-                except Exception:
-                    pass
-
-        return {'betas': betas, 'ses': ses, 'coef_labels': coef_labels,
-                'ref_level': ref_level, 'eta': eta, 'tau2': tau2, 'sig2': sig2,
-                'X': X, 'subj_codes': subj_codes, 'n_subjects': n_subjects}
-
-    def _flmm_factor_contribs(self, fitf):
-        """Per-subject contributions A[k, s, t] to each factor coefficient's GLS
-        estimate: the building block of every across-time covariance.
-
-        a_i,k(t) is subject i's clustered (CR0) contribution to coefficient k, so
-        A[k].T @ A[k] is the L×L covariance of coefficient k, and for any contrast
-        vector c the per-subject contributions c·A give the covariance of the
-        contrast function c'β(t). Returns (A, subs) with A shape (K, S, L)."""
-        X = fitf['X']; subj_codes = fitf['subj_codes']; eta = fitf['eta']
-        tau2 = fitf['tau2']; sig2 = fitf['sig2']
-        n, L = eta.shape
-        p = X.shape[1]
-        subs = np.unique(subj_codes)
-        A = np.zeros((p, len(subs), L))   # per-subject contribution to each coef
-        for t in range(L):
-            s2 = sig2[t]
-            if not (np.isfinite(s2) and s2 > 0):
-                continue
-            t2 = tau2[t] if np.isfinite(tau2[t]) else 0.0
-            XtViX = np.zeros((p, p))
-            pieces = []
-            for idx, si in enumerate(subs):
-                mflag = subj_codes == si
-                et_full = eta[mflag, t]
-                fin = np.isfinite(et_full)
-                if fin.sum() == 0:
-                    continue
-                Xi = X[mflag][fin]; et = et_full[fin]; ni = Xi.shape[0]
-                ones = np.ones(ni)
-                c = t2 / (s2 + ni * t2)
-                Xi_Vinv = (Xi.T - c * np.outer(Xi.T @ ones, ones)) / s2
-                XtViX += Xi_Vinv @ Xi
-                pieces.append((idx, Xi_Vinv, et))
-            if not pieces:
-                continue
-            try:
-                B = np.linalg.pinv(XtViX)
-            except Exception:
-                continue
-            for idx, Xi_Vinv, et in pieces:
-                A[:, idx, t] = B @ (Xi_Vinv @ et)
-        return A, subs
-
-    def _flmm_factor_qn(self, fitf, pointwise_only):
-        """Per-coefficient joint multipliers for the factor model (one GLS
-        subject-clustered covariance per coefficient). Returns list length K."""
-        p = fitf['X'].shape[1]
-        L = fitf['eta'].shape[1]
-        bonf = float(stats.norm.ppf(1 - 0.025 / max(1, L)))
-        if pointwise_only:
-            return [1.96] * p
-        if fitf['n_subjects'] < 3:
-            return [bonf] * p
-        A, _subs = self._flmm_factor_contribs(fitf)
-        qns = []
-        for j in range(p):
-            cov = A[j].T @ A[j]
-            if np.all(np.isfinite(cov)) and np.any(np.diag(cov) > 0):
-                qns.append(self._flmm_qn_from_cov(cov))
-            else:
-                qns.append(bonf)
-        return qns
+        levels = sorted(set(fac))
+        ref_level = str(ref_level) if str(ref_level) in levels else levels[0]
+        other = [lev for lev in levels if lev != ref_level]
+        X = np.column_stack([np.ones(len(fac))] + [(fac == lev).astype(float)
+                                                   for lev in other])
+        fit = tracy_flmm_scan.fit_timecourse(Z, X, codes)
+        fit.update(betas=fit['betas_all'],
+                   ses=np.sqrt(np.einsum('tjj->jt', fit['cov_all'])),
+                   coef_labels=['(Intercept)'] + other, ref_level=ref_level)
+        return fit
 
     @staticmethod
     def _flmm_smooth(beta, se):
@@ -42299,15 +42007,36 @@ For detailed documentation, see: TTL_FILE_GUIDE.md"""
         return beta_s, np.clip(se_s, 1e-9, None)
 
     @staticmethod
-    def _flmm_assemble_bands(beta_s, se_s, c_star):
-        """Build pointwise (z=1.96) + simultaneous (c_star) bands and sig masks."""
+    def _flmm_assemble_bands(beta_s, se_s, c_star, c_point=1.96):
+        """Build pointwise (c_point) + simultaneous (c_star) bands and sig masks."""
         with np.errstate(invalid='ignore', divide='ignore'):
             tstat = beta_s / se_s
-        ci_lo, ci_hi = beta_s - 1.96 * se_s, beta_s + 1.96 * se_s
+        ci_lo, ci_hi = beta_s - c_point * se_s, beta_s + c_point * se_s
         sci_lo, sci_hi = beta_s - c_star * se_s, beta_s + c_star * se_s
-        sig_pt = np.abs(tstat) > 1.96
+        sig_pt = np.abs(tstat) > c_point
         sig_sim = np.abs(tstat) > c_star
         return ci_lo, ci_hi, sci_lo, sci_hi, sig_pt, sig_sim
+
+    @staticmethod
+    def _flmm_term_spec(reference, groups_present, k):
+        """``(key, label, contrast, tested)`` for each term of a bout-order model
+        centered at bout ``k``; empty for the other models."""
+        if reference == 'across_bouts':
+            return [('mean', f"Mean signal at bout {k:.1f} (the average bout number)",
+                     [1, 0], False),
+                    ('slope', "Bout-order slope (Δz per bout)", [0, 1], True)]
+        if reference != 'interaction':
+            return []
+        ref, oth = (list(groups_present) + ['A', 'B'])[:2]
+        return [('slope_ref', f"Bout-order slope, {ref} (Δz per bout)", [0, 0, 1, 0], False),
+                ('slope_oth', f"Bout-order slope, {oth} (Δz per bout)", [0, 0, 1, 1], False),
+                ('slope_pooled', "Bout-order slope, both groups pooled (Δz per bout)",
+                 [0, 0, 1, 0.5], False),
+                ('slope_diff', f"Slope difference ({oth} − {ref})", [0, 0, 0, 1], True),
+                ('mean_ref', f"Mean signal at bout {k:.1f}, {ref}", [1, 0, 0, 0], False),
+                ('mean_oth', f"Mean signal at bout {k:.1f}, {oth}", [1, 1, 0, 0], False),
+                ('group_diff', f"Group difference at bout {k:.1f} ({oth} − {ref})",
+                 [0, 1, 0, 0], False)]
 
     def _flmm_model_terms(self, fit, reference, groups_present, pointwise_only):
         """Every readable term of a bout-order model, each with its own bands.
@@ -42317,48 +42046,21 @@ For detailed documentation, see: TTL_FILE_GUIDE.md"""
         at the average bout number, and for the interaction each group's own
         slope as well as their difference -- as dicts with beta/se/bands/sig.
         Each is a linear combination of the same per-timepoint fit, and its
-        simultaneous band uses that combination's own GLS covariance.
+        simultaneous band uses that combination's own spread between animals.
         ``tested`` marks the term the analysis was run to test.
         """
         if reference not in ('across_bouts', 'interaction'):
             return []
-        B, C = fit.get('betas_all'), fit.get('cov_all')
-        if B is None or C is None:
-            return []
-        k = fit.get('order_center') or 0.0
-        if reference == 'across_bouts':
-            spec = [('mean', f"Mean signal at bout {k:.1f} (the average bout number)",
-                     [1, 0], False),
-                    ('slope', "Bout-order slope (Δz per bout)", [0, 1], True)]
-        else:
-            ref, oth = (list(groups_present) + ['A', 'B'])[:2]
-            spec = [('slope_ref', f"Bout-order slope, {ref} (Δz per bout)", [0, 0, 1, 0], False),
-                    ('slope_oth', f"Bout-order slope, {oth} (Δz per bout)", [0, 0, 1, 1], False),
-                    ('slope_pooled', "Bout-order slope, both groups pooled (Δz per bout)",
-                     [0, 0, 1, 0.5], False),
-                    ('slope_diff', f"Slope difference ({oth} − {ref})", [0, 0, 0, 1], True),
-                    ('mean_ref', f"Mean signal at bout {k:.1f}, {ref}", [1, 0, 0, 0], False),
-                    ('mean_oth', f"Mean signal at bout {k:.1f}, {oth}", [1, 1, 0, 0], False),
-                    ('group_diff', f"Group difference at bout {k:.1f} ({oth} − {ref})",
-                     [0, 1, 0, 0], False)]
+        spec = self._flmm_term_spec(reference, groups_present,
+                                    fit.get('order_center') or 0.0)
         terms = []
         for key, label, c, tested in spec:
             c = np.asarray(c, float)
-            beta = c @ B
-            with np.errstate(invalid='ignore'):
-                se = np.sqrt(np.einsum('i,tij,j->t', c, C, c))
-            beta_s, se_s = self._flmm_smooth(beta, se)
-            c_star = 1.96
-            if not pointwise_only:
-                try:
-                    cov = self._flmm_gls_cov(fit, contrast=c)
-                    if np.all(np.isfinite(cov)) and np.any(np.diag(cov) > 0):
-                        q = self._flmm_qn_from_cov(cov)
-                        if np.isfinite(q) and q > 0:
-                            c_star = q
-                except Exception:
-                    pass
-            lo, hi, slo, shi, spt, ssim = self._flmm_assemble_bands(beta_s, se_s, c_star)
+            t = self._flmm_term_test(fit, c)
+            beta_s, se_s = t['beta'], t['se']
+            c_star = t['c_point'] if pointwise_only else t['c_star']
+            lo, hi, slo, shi, spt, ssim = self._flmm_assemble_bands(
+                beta_s, se_s, c_star, t['c_point'])
             terms.append({'key': key, 'label': label, 'contrast': c, 'tested': tested,
                           'beta': beta_s, 'se': se_s, 'ci_lo': lo, 'ci_hi': hi,
                           'sci_lo': slo, 'sci_hi': shi, 'sig_pointwise': spt,
@@ -42674,6 +42376,11 @@ cat("OK\n")
         dlg.resizable(False, False)
         result = {'value': None}
 
+        def _to_scan():
+            result['value'] = {'reference': 'scan'}
+            dlg.destroy()
+        ttk.Button(dlg, text="Scan all comparisons at once instead…",
+                   command=_to_scan).pack(anchor='w', padx=12, pady=(12, 0))
         ttk.Label(dlg, text="Reference point  (what β(t) represents):",
                   font=('Segoe UI', 9, 'bold')).pack(anchor='w', padx=12, pady=(12, 4))
         ref_var = tk.StringVar(value='zero')
@@ -42791,7 +42498,7 @@ cat("OK\n")
             state=('normal' if r_available else 'disabled'))
         r_radio.pack(anchor='w', padx=22, pady=1)
         py_radio = ttk.Radiobutton(
-            dlg, text="Python FUI (no R needed; bands ~5–10% vs fastFMM)",
+            dlg, text="Python FUI (no R needed)",
             variable=engine_var, value='python')
         py_radio.pack(anchor='w', padx=22, pady=1)
         engine_note = ttk.Label(dlg, text="", foreground='#b26a00',
@@ -42834,7 +42541,7 @@ cat("OK\n")
                 r_radio.configure(state='disabled')
                 engine_note.configure(
                     text="This analysis has no fastFMM implementation; it always "
-                         "runs on the Python FUI engine.")
+                    "runs on the Python FUI engine.")
             else:
                 if r_available:
                     r_radio.configure(state='normal')
@@ -42842,13 +42549,14 @@ cat("OK\n")
                         engine_var.set('r')
                 forced['from'] = None
                 engine_note.configure(text="")
-        ref_var.trace_add('write', _sync_engine_controls)
-        _sync_engine_controls()
 
         ttk.Separator(dlg, orient='horizontal').pack(fill='x', padx=12, pady=8)
         pw_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(dlg, text="Pointwise only (skip simultaneous band, faster)",
-                        variable=pw_var).pack(anchor='w', padx=22)
+        pw_check = ttk.Checkbutton(dlg, text="Pointwise only (skip simultaneous band, faster)",
+                                   variable=pw_var)
+        pw_check.pack(anchor='w', padx=22)
+        ref_var.trace_add('write', _sync_engine_controls)
+        _sync_engine_controls()
         # Analysis window: only these seconds enter the model and its bands.
         _fps = max(1e-9, float(self.get_fps()))
         pre_s = self.params.get('preboutframes', 0) / _fps
@@ -42918,6 +42626,7 @@ cat("OK\n")
         return result['value']
 
     _FLMM_REFERENCE_TITLES = {
+        'scan': "Scan of every comparison",
         'zero': "Signal ≠ 0 over time",
         'across_bouts': "Across bouts (effect of bout order)",
         'between_groups': "Between groups",
@@ -43024,7 +42733,7 @@ cat("OK\n")
             return self._phase_progress(q, f"{label}: {channel}",
                                         base + span * frac_base, span * frac_span)
 
-        coef_labels = betas_s = ses_s = c_stars = None
+        coef_labels = betas_s = ses_s = c_stars = c_points = None
         backend_label = None
         engine_note = None
         fitf = None
@@ -43048,14 +42757,13 @@ cat("OK\n")
                 Z, subjects, factor, ref_level=ref_level,
                 progress=_phase(0.0, 0.55, "Factor fit"), log=logq)
             coef_labels = fitf['coef_labels']
-            qns = self._flmm_factor_qn(fitf, pointwise_only)
-            betas_s, ses_s = [], []
-            for j in range(len(coef_labels)):
-                bj, sj = self._flmm_smooth(fitf['betas'][j], fitf['ses'][j])
-                betas_s.append(bj); ses_s.append(sj)
-            c_stars = [1.96 if pointwise_only else qns[j]
-                       for j in range(len(coef_labels))]
-            backend_label = "Python FUI (GLS coefficient covariance)"
+            tests = [self._flmm_term_test(fitf, row) for row in np.eye(len(coef_labels))]
+            betas_s = [t['beta'] for t in tests]
+            ses_s = [t['se'] for t in tests]
+            c_points = [t['c_point'] for t in tests]
+            c_stars = c_points if pointwise_only else [t['c_star'] for t in tests]
+            backend_label = (self._FLMM_BACKEND if fitf['n_subjects'] >= 3
+                             else self._FLMM_BACKEND_FEW)
 
         # Level-vs-level contrasts, computed as part of every run so the
         # per-subject peak effect is always available for the plot and the PDF
@@ -43081,7 +42789,7 @@ cat("OK\n")
         panel = {
             'channel': channel, 'time': time_axis, 'coef_labels': coef_labels,
             'ref_level': ref_level, 'betas': betas_s, 'ses': ses_s,
-            'c_stars': c_stars, 'pointwise_only': pointwise_only,
+            'c_stars': c_stars, 'c_points': c_points, 'pointwise_only': pointwise_only,
             'behavior': behavior_label, 'backend': backend_label,
             'n_subjects': n_subjects, 'Z': Z, 'levels': levels,
             'subjects': sorted(set(str(s) for s in subjects)),
@@ -43090,7 +42798,7 @@ cat("OK\n")
             '_raw_subjects': subjects, '_raw_factor': factor,
             'engine_note': engine_note,
             'result': result,
-            'contrast_backend': ("Python FUI (GLS coefficient covariance)"
+            'contrast_backend': (self._FLMM_BACKEND
                                  if result is not None else None),
         }
         return panel, None
@@ -43148,7 +42856,8 @@ cat("OK\n")
             p = panels[key]
             return self._build_flmm_factor_figure(
                 p['time'], p['coef_labels'], p['ref_level'], p['betas'], p['ses'],
-                p['c_stars'], p['pointwise_only'], p['channel'], p['behavior'])
+                p['c_stars'], p['pointwise_only'], p['channel'], p['behavior'],
+                c_points=p.get('c_points'))
 
         def make_lines(key):
             p = panels[key]
@@ -43173,16 +42882,6 @@ cat("OK\n")
 
     def plot_timecourse_flmm(self):
         """Plot ▾ → FLMM-style time-course statistics over the bout window."""
-        try:
-            import statsmodels.api as sm  # noqa: F401
-        except ImportError:
-            messagebox.showinfo(
-                "statsmodels required",
-                "Time-Course Statistics needs the 'statsmodels' package.\n\n"
-                "Install it with:\n    pip install statsmodels\n\n"
-                "then restart TRACY.")
-            return
-
         # --- Resolve selection (mirrors compare_across_bouts) ---
         in_group_mode = self.bout_analysis_by_var.get() == "Group"
         selected_groups = []
@@ -43259,6 +42958,9 @@ cat("OK\n")
         if not choice:
             return
         reference = choice['reference']
+        if reference == 'scan':
+            self.plot_flmm_scan()
+            return
         pointwise_only = choice['pointwise_only']
         sel_channels = choice['channels'] or [channel]
         # Resolve the engine ONCE, here, so what the confirmation promises is
@@ -43430,6 +43132,8 @@ cat("OK\n")
         then one entry per cached run, newest first."""
         menu.delete(0, 'end')
         menu.add_command(label="New analysis…", command=self.plot_timecourse_flmm)
+        menu.add_command(label="Scan all comparisons…",
+                         command=self.plot_flmm_scan)
         menu.add_separator()
         hist = getattr(self, 'flmm_results_history', [])
         if not hist:
@@ -43526,6 +43230,7 @@ cat("OK\n")
         n_subjects = len(set(subjects.tolist()))
         backend_label = None
         beta_s = se_s = None
+        c_point = 1.96
         engine_note = None
         fit = None
         if engine == 'r':
@@ -43544,13 +43249,14 @@ cat("OK\n")
         if beta_s is None:      # python engine (chosen or fallback)
             fit = self._fit_timecourse(Z, subjects, groups, orders, model_reference,
                                        ref_level=ref_level, progress=prog, log=logq)
-            beta_s, se_s = self._flmm_smooth(fit['beta'], fit['se'])
-            qn, qn_method = self._flmm_python_qn(
-                fit, Z, groups, model_reference, pointwise_only)
-            c_star = qn
-            backend_label = f"Python FUI ({qn_method})"
+            t = self._flmm_term_test(fit, np.eye(fit['X'].shape[1])[fit['coef_idx']])
+            beta_s, se_s = t['beta'], t['se']
+            c_point = t['c_point']
+            c_star = c_point if pointwise_only else t['c_star']
+            backend_label = (self._FLMM_BACKEND if fit['n_subjects'] >= 3
+                             else self._FLMM_BACKEND_FEW)
         (ci_lo, ci_hi, sci_lo, sci_hi, sig_pt, sig_sim) = self._flmm_assemble_bands(
-            beta_s, se_s, c_star)
+            beta_s, se_s, c_star, c_point)
 
         terms, terms_backend = [], None
         if model_reference in ('across_bouts', 'interaction'):
@@ -43565,7 +43271,8 @@ cat("OK\n")
                 prog(0.92, "simultaneous bands for each model term…")
             terms = self._flmm_model_terms(fit, model_reference, groups_present,
                                            pointwise_only)
-            terms_backend = "Python FUI (GLS coefficient covariance)"
+            terms_backend = (self._FLMM_BACKEND if fit['n_subjects'] >= 3
+                             else self._FLMM_BACKEND_FEW)
 
         return {
             'channel': channel, 'time': time_axis, 'beta': beta_s, 'se': se_s,
@@ -43801,7 +43508,7 @@ cat("OK\n")
 
     def _build_flmm_factor_figure(self, time_axis, coef_labels, ref_level,
                                   betas_s, ses_s, c_stars, pointwise_only,
-                                  channel, behavior):
+                                  channel, behavior, c_points=None):
         """Multi-panel factor figure: one panel per coefficient (intercept = mean
         of the reference level; each other = that level vs the reference).
         Mirrors fastFMM's factor-variable plot."""
@@ -43813,7 +43520,8 @@ cat("OK\n")
             ax = fig.add_subplot(nrows, ncols, j + 1)
             beta = betas_s[j]; se = ses_s[j]; c_star = c_stars[j]
             ci_lo, ci_hi, sci_lo, sci_hi, sig_pt, sig_sim = self._flmm_assemble_bands(
-                beta, se, c_star)
+                beta, se, c_star,
+                1.96 if c_points is None else c_points[j])
             if not pointwise_only:
                 ax.fill_between(time_axis, sci_lo, sci_hi, color='#B0BEC5',
                                 alpha=0.45, label='95% simultaneous')
@@ -43871,7 +43579,7 @@ cat("OK\n")
         for j, label in enumerate(coef_labels):
             with np.errstate(invalid='ignore', divide='ignore'):
                 tstat = betas_s[j] / ses_s[j]
-            thr = 1.96 if pointwise_only else c_stars[j]
+            thr = c_stars[j]
             sig = np.abs(tstat) > thr
             title = (f"Mean signal: {ref_level}" if j == 0
                      else f"{ref_level} vs {label}")
@@ -43894,48 +43602,18 @@ cat("OK\n")
 
     # ---- Pairwise: every behavior vs every other (FDR-corrected panel) --------
 
-    def _flmm_contrast_supt(self, betas, ses, A, c, n_sim=10000):
-        """Global sup-t (max|β/se|) functional Wald test for ONE contrast c'β(t)
-        from a factor fit. ``A`` is the (K,S,L) per-subject contribution tensor
-        (or None → delta-method Bonferroni fallback). Returns a record dict with
-        the RAW p-value (FDR is applied by the caller across a family of pairs)."""
-        bc = c @ betas                              # raw contrast β(t)
-        if A is not None:
-            ac = np.tensordot(c, A, axes=(0, 0))    # (S, L)
-            cov = ac.T @ ac                          # (L, L)
-            var = np.diag(cov).copy()
-        else:
-            cov = None
-            var = (c ** 2) @ (ses ** 2)             # delta method (fallback)
-        valid = np.isfinite(bc) & np.isfinite(var) & (var > 1e-15)
-        bc_in = np.where(valid, bc, np.nan)
-        se_in = np.where(valid, np.sqrt(np.clip(var, 1e-18, None)), np.nan)
-        bc_s, se_s = self._flmm_smooth(bc_in, se_in)
-        with np.errstate(invalid='ignore', divide='ignore'):
-            tvec = np.abs(bc_s / se_s)
-        vt = np.where(valid)[0]
-        t_obs = float(np.max(tvec[vt])) if vt.size else np.nan
-        if cov is not None and vt.size >= 2:
-            cov_v = cov[np.ix_(vt, vt)]
-            pval, c_star = self._flmm_supt_pvalue(cov_v, t_obs, n_sim=n_sim)
-        else:
-            Lv = max(1, int(vt.size))
-            c_star = float(stats.norm.ppf(1 - 0.025 / Lv))
-            pval = (float(min(1.0, 2 * Lv * stats.norm.sf(t_obs)))
-                    if np.isfinite(t_obs) else 1.0)
-        sig_mask = np.zeros(len(bc), dtype=bool)
-        sig_mask[vt] = tvec[vt] > c_star
-        if vt.size:
-            kpk = vt[int(np.argmax(np.abs(bc_s[vt])))]
-            peak, peak_k = float(bc_s[kpk]), int(kpk)
-        else:
-            peak, peak_k = np.nan, -1
-        return {'p_raw': float(pval), 't_obs': t_obs, 'c_star': c_star,
-                'sig_mask': sig_mask, 'beta': bc_s, 'se': se_s,
-                'peak': peak, 'peak_k': peak_k}
+    def _flmm_contrast_supt(self, fitf, c):
+        """Whole-window test that the contrast c'β(t) of a factor fit is nonzero
+        anywhere.  Returns a record with the RAW p-value (FDR is applied by the
+        caller across a family of pairs)."""
+        t = self._flmm_term_test(fitf, c)
+        b = t['beta']
+        k = int(np.nanargmax(np.abs(b))) if np.isfinite(b).any() else -1
+        return {'p_raw': t['p'], 'c_star': t['c_star'], 'sig_mask': t['sig'],
+                'beta': b, 'se': t['se'],
+                'peak': float(b[k]) if k >= 0 else np.nan, 'peak_k': k}
 
-    def _flmm_pairwise_pmatrix(self, fitf, levels, ref_level, n_sim=10000,
-                               progress=None):
+    def _flmm_pairwise_pmatrix(self, fitf, levels, ref_level, progress=None):
         """Every level-vs-level contrast from ONE joint factor fit.
 
         For each unordered pair (A, B) build the contrast function β(t)=meanA−meanB
@@ -43943,15 +43621,10 @@ cat("OK\n")
         p-values are Benjamini-Hochberg FDR corrected across all pairs. Returns a
         dict of matrices/records, or None. ``progress(frac, detail)`` (optional) is
         called as the joint covariance and per-pair tests advance."""
-        betas = fitf['betas']              # (K, L)
-        ses = fitf['ses']                  # (K, L)
-        p_coef = betas.shape[0]
+        p_coef = fitf['betas'].shape[0]
         other = [lev for lev in levels if lev != ref_level]
         pos = {lev: 1 + other.index(lev) for lev in other}  # coef col of each level
         use_gls = fitf['n_subjects'] >= 3
-        if progress is not None:
-            progress(0.0, "computing joint covariance…")
-        A = self._flmm_factor_contribs(fitf)[0] if use_gls else None
 
         n = len(levels)
         n_pairs_total = n * (n - 1) // 2
@@ -43968,7 +43641,7 @@ cat("OK\n")
                     c[pos[x]] += 1.0
                 if y != ref_level:
                     c[pos[y]] -= 1.0
-                rec = self._flmm_contrast_supt(betas, ses, A, c, n_sim=n_sim)
+                rec = self._flmm_contrast_supt(fitf, c)
                 rec['x'], rec['y'] = x, y
                 records[(i, j)] = rec
                 pair_idx.append((i, j)); raw_p.append(rec['p_raw'])
@@ -44414,21 +44087,18 @@ cat("OK\n")
             self._phase_progress(
                 q, f"Behavior {beh}  ({bi + 1}/{B})", base + 0.90 * span,
                 0.10 * span)(0.0, "testing channel pairs…")
-            betas, ses = fitf['betas'], fitf['ses']
-            A = (self._flmm_factor_contribs(fitf)[0]
-                 if fitf['n_subjects'] >= 3 else None)
             other = [lv for lv in levels if lv != ref]
             pos = {lv: 1 + other.index(lv) for lv in other}
             recs = {}
             for i in range(len(levels)):
                 for j in range(i):
                     x, y = levels[i], levels[j]
-                    c = np.zeros(betas.shape[0])
+                    c = np.zeros(len(levels))
                     if x != ref:
                         c[pos[x]] += 1.0
                     if y != ref:
                         c[pos[y]] -= 1.0
-                    rec = self._flmm_contrast_supt(betas, ses, A, c)
+                    rec = self._flmm_contrast_supt(fitf, c)
                     rec['x'], rec['y'] = x, y
                     recs[(i, j)] = rec
                     raw_records.append((beh, i, j))
@@ -44438,7 +44108,7 @@ cat("OK\n")
                 'levels': levels, 'records': recs, 'ref_level': ref,
                 'n_bouts': int(Z.shape[0]),
                 'n_subjects': len(set(subjects.tolist())),
-                'gls': A is not None,
+                'gls': fitf['n_subjects'] >= 3,
                 'time': (np.arange(L) - prebout) / fps}
         # Status only: never lower the bar (the last behavior already advanced it
         # near 1.0); the final ('progress', 1.0) is emitted after the store builds.
@@ -44501,6 +44171,9 @@ cat("OK\n")
         """Render pairwise results into the bout canvas with a selector to switch
         between panels (channels or behaviors). ``store`` supplies make_fig(key)
         and make_lines(key) closures plus the ordered key list."""
+        if store.get('kind') == 'scan':
+            self._show_flmm_scan(store)
+            return
         for w in self.bout_histogram_frame.winfo_children():
             w.destroy()
         keys = store['order']
@@ -44727,7 +44400,7 @@ cat("OK\n")
 
         The factor figure itself may have been drawn by R fastFMM, but fui() does
         not return the joint coefficient covariance every pair needs, so these
-        contrasts come from one joint Python GLS fit. The peak-effect window
+        contrasts come from one joint Python fit. The peak-effect window
         labels that provenance so the two are never conflated."""
         Z = panel.get('Z')
         subjects = panel.get('_raw_subjects')
@@ -44752,7 +44425,7 @@ cat("OK\n")
                                     "Could not compute the level contrasts.")
                 return
             panel['result'] = holder['result']
-            panel['contrast_backend'] = "Python FUI (GLS coefficient covariance)"
+            panel['contrast_backend'] = self._FLMM_BACKEND
             then()
 
         self._run_with_progress(
@@ -44879,10 +44552,12 @@ cat("OK\n")
                  "companion: the smallest level at which the joint band first",
                  "excludes 0 anywhere in the window.",
                  "",
-                 "Coefficient-function covariance: subject-clustered (CR0) sandwich",
-                 "[Liang & Zeger 1986]; with few subjects CR0 is mildly",
-                 "anticonservative [Cameron & Miller 2015]; use the R/fastFMM engine",
-                 "for the exact analytic band. β(t) smoothing: Savitzky-Golay [1964]."]
+                 "Python engine: standard errors are clustered by animal [Liang & Zeger",
+                 "1986], each timepoint's variance is averaged with the window's mean",
+                 "variance, and the band's multiplier is simulated for the number of",
+                 "animals, because clustered errors understate uncertainty when there",
+                 "are few [Cameron & Miller 2015]. The R engine uses fastFMM's own",
+                 "analytic band. β(t) smoothing: Savitzky-Golay [1964]."]
         if family_note:
             lines += ["",
                       f"Across-family correction: Benjamini-Hochberg FDR [1995] over "
@@ -45038,9 +44713,8 @@ cat("OK\n")
                   ""]
         if result['gls']:
             lines += [
-                "Python FUI engine (no R). β(t) matches lme4/fastFMM closely; the joint",
-                "covariance is subject-clustered (CR0) and can run ~5–10% anticonservative",
-                "with few subjects; treat borderline FDR p near 0.05 with caution."]
+                "Python FUI engine (no R). Errors are clustered by animal and the",
+                "threshold allows for how few animals there are."]
         else:
             lines += [
                 "Few subjects (<3): delta-method + Bonferroni-across-time fallback",
@@ -45169,7 +44843,7 @@ cat("OK\n")
                   "",
                   "Python FUI engine (no R). Bouts from both channels are pooled into",
                   "one per-behavior model with a subject random intercept; the channel",
-                  "factor's joint covariance is subject-clustered (CR0)."]
+                  "factor's errors are clustered by animal."]
         lines += self._flmm_method_citations(
             family_note=f"the {n_tests} behavior test(s)")
         return lines
@@ -45221,7 +44895,7 @@ cat("OK\n")
         if pointwise_only:
             lines.append("Bands     : pointwise 95% only (simultaneous skipped)")
         else:
-            lines.append(f"Bands     : pointwise (z=1.96) + simultaneous (c*={c_star:.3f})")
+            lines.append(f"Bands     : pointwise + simultaneous (c*={c_star:.3f})")
         lines.append("=" * 70)
 
         sig = np.asarray(sig_sim if not pointwise_only else sig_pt)
@@ -45256,10 +44930,9 @@ cat("OK\n")
         else:
             lines += [
                 "",
-                "Note: pure-Python FUI. β(t) matches R lme4/fastFMM to ~1e-14; the",
-                "confidence bands use a GLS subject-clustered coefficient covariance and",
-                "are within ~5–10% of fastFMM (small-sample correction + spline covariance",
-                "smoothing differ). Select the R fastFMM engine for exact bands.",
+                "Note: Python FUI. β(t) is the REML estimate at each timepoint. The bands",
+                "come from the spread between animals and allow for few animals, so they",
+                "can differ from fastFMM's, which use the model's own standard errors.",
             ]
         lines += self._flmm_method_citations()
         return lines
@@ -45310,6 +44983,12 @@ cat("OK\n")
             messagebox.showinfo(
                 "No Data",
                 "Run Plot ▾ → Time-Course Statistics (FLMM-style) → New analysis… first.")
+            return
+        if d.get('kind') == 'scan':
+            table = self._flmm_scan_frames(d)['All_comparisons']
+            self.root.clipboard_clear()
+            self.root.clipboard_append(table.to_csv(sep='\t', index=False))
+            messagebox.showinfo("Copied", f"{len(table)} comparisons copied to clipboard.")
             return
         if d.get('kind') in ('pairwise_within', 'pairwise_across'):
             # Long table across every panel: one row per contrast with raw+FDR p.
@@ -45391,7 +45070,7 @@ cat("OK\n")
                     cells = [str(p.get('channel', '')), f"{time[i]:.4f}"]
                     for j in range(len(p['coef_labels'])):
                         b = p['betas'][j][i]; s = p['ses'][j][i]
-                        thr = 1.96 if p['pointwise_only'] else p['c_stars'][j]
+                        thr = p['c_stars'][j]
                         sig = '1' if (s > 0 and abs(b / s) > thr) else '0'
                         cells += [f"{b:.6f}", f"{s:.6f}", sig]
                     rows.append('\t'.join(cells))
@@ -45578,7 +45257,7 @@ cat("OK\n")
             "Simultaneous 95% band - a wider band that holds for the whole curve at once,",
             "        correcting for testing every time point; a window is significant",
             "        where this band excludes 0.",
-            "c* - the multiplier that sets the simultaneous band width (1.96 = pointwise).",
+            "c* - the multiplier that sets the simultaneous band width.",
             "z-score - the photometry signal in standard deviations from baseline.",
             "SEM - standard error of the mean across animals.",
             "", "HOW THE SHEETS FIT TOGETHER",
@@ -45616,7 +45295,7 @@ cat("OK\n")
     def export_flmm_workbook(self):
         """Save the last FLMM time-course result as an Excel workbook."""
         d = getattr(self, 'flmm_timecourse_data', None)
-        if d and d.get('kind') != 'timecourse':
+        if d and d.get('kind') not in ('timecourse', 'scan'):
             # Factor / pairwise results have no workbook layout: copy their table.
             self.export_timecourse_flmm()
             return
@@ -45629,7 +45308,7 @@ cat("OK\n")
                 "copy/paste or the PDF report.")
             return
         import pandas as pd
-        default = (f"FLMM {d['behavior']} {d['reference']}.xlsx"
+        default = (f"FLMM {d['behavior']} {d.get('reference', 'scan')}.xlsx"
                    .replace('/', '-').replace('\\', '-'))
         path = filedialog.asksaveasfilename(
             title="Export FLMM Workbook", defaultextension=".xlsx",
@@ -45637,7 +45316,8 @@ cat("OK\n")
         if not path:
             return
         try:
-            sheets = self._flmm_workbook_frames(d)
+            sheets = (self._flmm_scan_frames(d) if d.get('kind') == 'scan'
+                      else self._flmm_workbook_frames(d))
             with pd.ExcelWriter(path, engine='openpyxl') as writer:
                 for name, df in sheets.items():
                     df.to_excel(writer, sheet_name=name, index=False)
@@ -45782,6 +45462,7 @@ cat("OK\n")
         pretty = {'pairwise_within': "Pairwise (within channel)",
                   'pairwise_across': "Pairwise (same behavior across channels)",
                   'factor': "Factor model", 'single': "Time-course",
+                  'scan': "Scan of every comparison",
                   'timecourse': "Time-course"}.get(kind, "FLMM")
         panels = list(self._flmm_report_panels(d))
 
